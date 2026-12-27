@@ -1,11 +1,96 @@
-# Results of stage 1
+# Results
 
-Measured on 26 December 2026 with the release build, on an otherwise idle PC:
-Intel Core i5-14600KF (14 cores, 20 threads), 32 GB RAM, Windows 11 Home 22631, Microsoft Defender
-on. C: is a 475 GB NVMe SSD, D: a 931 GB hard disk, both NTFS. Together they hold 3.9 million files
-and folders. Reading the file tables of both drives was measured the same evening, as administrator.
+- [Stage 2: live updates](#stage-2-live-updates)
+- [Stage 1: indexer and search](#stage-1-indexer-and-search)
 
-## Targets
+All of this was measured on one PC: Intel Core i5-14600KF (14 cores, 20 threads), 32 GB RAM, Windows
+11 Home 22631, Microsoft Defender on. C: is a 475 GB NVMe SSD, D: a 931 GB hard disk, both NTFS.
+
+## Stage 2: live updates
+
+Measured on 27 December 2026 with the release build. `rsk bench live` keeps the index of the real
+drive C: up to date while it creates, changes, renames and deletes files of its own. It searches for
+them again and again until every result is right, so the times include the search. Each kind of
+change was made 200 times, at random moments. An administrator sees 2.46 million files and folders
+on C:, a normal user 2.27 million.
+
+| | Change journal, as administrator | Watching folders, as a normal user |
+|---|---|---|
+| Up to date after the first start | 14.2 s, up to 19.4 s in other runs | 5.1 s; 20.9 s when Windows has not cached the folders |
+| after another start | 0.3 s; 0.7 s with 9,700 changes to catch up on | the same as the first |
+| **Results are right after** | median / 95% / slowest | median / 95% / slowest |
+| a file was written | 0.3 / 2.1 / 96 ms | 1.5 / 2.1 / 38 ms |
+| enlarged | 0.4 / 2.4 / 139 ms | 1.5 / 2.0 / 7 ms |
+| renamed | 0.5 / 2.0 / 54 ms | 0.6 / 2.0 / 17 ms |
+| deleted | 0.4 / 2.1 / 21 ms | 0.3 / 1.8 / 4 ms |
+| 10,000 files were created, in 1.6 and 2.1 s | 190 ms, 4 to 151 ms in other runs | 12 ms, 66 ms in an earlier run |
+| their folder was moved | 2 ms, up to 20 ms in other runs | 13 ms, up to 165 ms in earlier runs |
+| they were deleted, in 0.9 and 1.7 s | 2 ms, up to 15 ms in other runs | 8 ms |
+| **Costs** | | |
+| Longest time a search had to wait for a change | 0.2 ms, 5.0 ms in another run | 20 ms |
+| Processor time when left alone, on all cores together | at most 0.08% of one core | at most 0.16% of one core |
+| Memory for all of this | 192 MB private | 172 MB private |
+
+- The slowest cases have a reason: after larger updates RustySeek rests for up to 0.2 s, so that it
+  needs no more than about a tenth of one core.
+- On a busy PC it can take longer: while other programs kept it busy, single changes were found up to
+  3.1 s late. In such moments the test got no processor time at all. A pause of 20 ms took 1.5 s, and
+  renaming one file 2.4 s.
+- Changes in memory only, with `rsk bench edits --files 1000000`: 0.65 microseconds each, 9.9 MB of
+  memory on top of 64.9 MB, and searches afterwards take 0.28 instead of 0.24 ms (median).
+
+### Checks
+
+- As administrator, `rsk watch` followed C: and D: while a program was built, 6,700 files were copied,
+  a repository was cloned and deleted, and another program made 20,000 random changes. The index of
+  C: took in 49,890 changes. After that, `rsk verify` compared all 2,470,271 entries with the drive:
+  no unexplained difference. 53 had another size or date than Windows says, nearly all of them files
+  in use.
+- The same as a normal user, by watching the folders of C:: 46,617 changes, 2,277,182 entries, no
+  unexplained difference.
+- Virtual disks with NTFS, exFAT, FAT32 and ReFS were connected and disconnected while `rsk watch` was
+  running. Random changes were made on each of them, also while nobody was watching. The NTFS disk
+  got a change journal, lost it, and had more changes than its journal could hold. `chkdsk` got the
+  drives when it asked for them. `rsk verify` found no difference afterwards, on any of them.
+- Windows was asked to remove these disks as if they were being ejected. RustySeek let go of them at
+  once. Windows removed them in 8 of 10 cases, within 1.3 s, and refused twice. It also refuses
+  without RustySeek: 8 times out of 8 right after many changes. On a quiet NTFS disk it never did,
+  in 42 attempts, whichever of the connections that RustySeek needs were open.
+- 154 automated tests pass. In two of them, which take longer, 30,000 simulated NTFS volumes and 300
+  real folders are changed at random and followed. The simulated ones change while they are being
+  read, reuse file numbers, fail to be read, and lose the program in the middle of its work.
+- 59 typical mistakes were built into copies of the code on purpose, one at a time, to see whether
+  the tests notice. 14 went unnoticed at first. Now 2 do, which cost time but do not make the index
+  wrong: reading files that have just been deleted, and noticing a new drive a few seconds late.
+- All 47 `unsafe` blocks are in `crates/win`, each with its justification, and 3 more in its tests.
+
+### What the tests on drives found
+
+- **Dates of folders were too old.** A folder's date changes with its contents, but NTFS writes the
+  new one into the file table only when some program closes the folder, or up to an hour later, and
+  the change journal does not mention it. RustySeek now asks for it a little later. `rsk verify` had
+  overlooked this, because it compared with the listing of the folder above, which is late in the
+  same way: on C:, for 27 of 583,971 folders. Now it asks each folder itself.
+- **Saving the index held up updates** for up to 4.1 s on a busy PC, because RustySeek waited until
+  the disk had everything. It no longer does, and needs 0.1 to 0.2 s, or up to 0.9 s on a busy PC.
+  Searches go on meanwhile. Should the power fail before the disk has everything, checksums tell
+  that the file is damaged, and the drive is scanned again.
+- **A drive that was unplugged and came right back was ignored** for 9 s. Now it takes at most 0.2 s.
+
+### Not tested
+
+- Real USB drives and ejecting them, network drives, BitLocker, disks with 4 KB sectors, Windows 10.
+- PCs with fewer or slower cores.
+- Saving the index while Windows is still busy recording that all folders of a drive were accessed,
+  as described at the end of [Indexing](#indexing). RustySeek now waits a minute before it saves.
+
+## Stage 1: indexer and search
+
+Measured on 26 December 2026 with the release build, on an otherwise idle PC. Both drives together
+hold 3.9 million files and folders. Reading their file tables was measured the same evening, as
+administrator.
+
+### Targets
 
 | Target | Measured | |
 |---|---|---|
@@ -17,7 +102,7 @@ and folders. Reading the file tables of both drives was measured the same evenin
 | Under 150 MB RAM with 1 million files | 67 to 79 MB | **met**; the 4.1 million entries of this PC, read from the file tables, take 250 MB |
 | Window visible within 50 ms of the hotkey | | stage 4 |
 
-## Keystrokes
+### Keystrokes
 
 `rsk bench` types 20 searches one letter at a time and runs every step 15 times. One measurement
 covers reading the query, searching, and building the paths of the first 100 results. It does not
@@ -41,7 +126,7 @@ include the pipe between service and window, or drawing.
   down a list sorted by name takes 1 s, because each page is sorted afresh. The window will need to
   keep the order.
 
-## Against Windows Search
+### Against Windows Search
 
 `bench/compare-windows-search.ps1` asks Windows Search through its own SQL interface, without the
 delays of the Start menu, for the first 100 names that begin with a word ("prefix") or contain it
@@ -71,7 +156,7 @@ delays of the Start menu, for the first 100 names that begin with a word ("prefi
   and the PC busy, for 2. Keeping track of three-letter sequences instead of only pairs fixed that.
   The final build has not been measured on a busy PC.
 
-## Indexing
+### Indexing
 
 | | Time | Peak memory |
 |---|---|---|
@@ -94,7 +179,7 @@ that. Telling Windows not to record the access works, but needs a right that a n
 less than a third of the folders. Reading the file table, as the finished service will do, avoids
 the problem.
 
-## Checks
+### Checks
 
 - 92 automated tests pass. They include damaged file tables and index files, bad sectors, hard
   links, junctions, very long paths, and a comparison of the search with a plain one on random data.
@@ -111,7 +196,7 @@ the problem.
   apps also show their programs a private copy of `AppData`, so tests belong in a normal terminal.
 - All 26 `unsafe` blocks are in `crates/win`, each with its justification.
 
-## Not tested
+### Not tested
 
 - USB drives, FAT32, exFAT, ReFS, network drives, BitLocker, disks with 4 KB sectors, Windows 10.
   This PC has none of them.

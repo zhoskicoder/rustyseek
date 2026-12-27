@@ -49,6 +49,16 @@ impl<'a> Record<'a> {
     /// NTFS replaces the last two bytes of every block with a counter so that an interrupted
     /// write can be recognised; the real bytes are kept in the record's header.
     pub fn open(bytes: &'a mut [u8]) -> Result<Option<Self>, Error> {
+        Self::parse(bytes, false)
+    }
+
+    /// Opens a record that was not read from the disk but handed over by Windows, which keeps
+    /// records in memory without that protection. A protected one is accepted as well.
+    pub fn open_live(bytes: &'a mut [u8]) -> Result<Option<Self>, Error> {
+        Self::parse(bytes, true)
+    }
+
+    fn parse(bytes: &'a mut [u8], is_live: bool) -> Result<Option<Self>, Error> {
         const HEADER: Error = Error::Damaged("unreadable record header");
         match bytes.first_chunk() {
             Some(b"FILE") => {}
@@ -66,12 +76,11 @@ impl<'a> Record<'a> {
             return Err(HEADER);
         }
         let counter = [bytes[array], bytes[array + 1]];
-        for block in 1..count {
-            let end = block * BLOCK - 2;
-            if bytes[end..end + 2] != counter {
-                return Err(Error::Damaged("interrupted write"));
-            }
-            bytes.copy_within(array + block * 2..array + block * 2 + 2, end);
+        let ends = |block: usize| block * BLOCK - 2..block * BLOCK;
+        if (1..count).all(|block| bytes[ends(block)] == counter) {
+            (1..count).for_each(|block| bytes.copy_within(array + block * 2..array + block * 2 + 2, ends(block).start));
+        } else if !is_live {
+            return Err(Error::Damaged("interrupted write"));
         }
         let attributes = u16_at(bytes, 20).ok_or(HEADER)? as usize;
         let used = u32_at(bytes, 24).ok_or(HEADER)? as usize;
@@ -290,6 +299,20 @@ mod tests {
         let mut raw = sample();
         raw[1022] ^= 1;
         assert!(matches!(Record::open(&mut raw), Err(Error::Damaged("interrupted write"))));
+    }
+
+    #[test]
+    fn records_handed_over_by_windows_need_no_repair() {
+        let contents: Vec<u8> = (0..700u32).map(|i| (i % 251) as u8).collect();
+        let mut writer = RecordWriter::new(1024, 40, 1, true, false, None);
+        writer.resident(DATA, None, &contents);
+        let mut raw = writer.finish();
+        // The first time repairs it, the second time finds it repaired.
+        for _ in 0..2 {
+            let record = Record::open_live(&mut raw).unwrap().unwrap();
+            assert_eq!(record.attributes().next().unwrap().unwrap().value().unwrap(), contents);
+        }
+        assert!(Record::open(&mut raw).is_err());
     }
 
     #[test]

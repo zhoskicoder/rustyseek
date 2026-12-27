@@ -4,6 +4,7 @@
 //! rules out most of the name table, vectorised substring search finds the sequence in the rest,
 //! and only names that contain it are examined further.
 
+use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
 
@@ -76,16 +77,15 @@ pub struct Results {
 /// Searches one slab of a volume and reports each match with its score.
 type Scan<'a> = dyn Fn(&VolumeIndex, usize, &mut dyn FnMut(EntryId, i32)) + Sync + 'a;
 
-/// All indexed volumes.
-#[derive(Default)]
-pub struct Catalog {
-    pub volumes: Vec<VolumeIndex>,
+/// All indexed volumes, or references to them.
+pub struct Catalog<V = VolumeIndex> {
+    pub volumes: Vec<V>,
 }
 
-impl Catalog {
+impl<V: Borrow<VolumeIndex>> Catalog<V> {
     /// Files and folders across all volumes.
     pub fn len(&self) -> usize {
-        self.volumes.iter().map(|v| v.len() - 1).sum()
+        self.volumes.iter().map(|v| v.borrow().len() - 1).sum()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -93,33 +93,33 @@ impl Catalog {
     }
 
     pub fn volume(&self, hit: &Hit) -> &VolumeIndex {
-        &self.volumes[hit.volume as usize]
+        self.volumes[hit.volume as usize].borrow()
     }
 
     pub fn search(&self, query: &Query, options: &Options) -> Results {
+        let volumes: Vec<&VolumeIndex> = self.volumes.iter().map(Borrow::borrow).collect();
         let matcher = Matcher::new(query, options);
         let has_terms = !matcher.words.is_empty() || !matcher.paths.is_empty();
         let order = Order {
-            catalog: self,
+            volumes: &volumes,
             // Without words there is nothing to rank by; the newest files are the most useful.
             sort: if options.sort == Sort::Relevance && !has_terms { Sort::Modified } else { options.sort },
             reverse: options.reverse,
             keep: options.offset.saturating_add(options.limit),
             floor: AtomicI32::new(i32::MIN),
         };
-        let jobs: Vec<(u32, usize)> = self
-            .volumes
+        let jobs: Vec<(u32, usize)> = volumes
             .iter()
             .enumerate()
             .filter(|(_, volume)| query.filters.accepts_disk(volume))
-            .flat_map(|(v, volume)| (0..volume.len().div_ceil(SLAB)).map(move |slab| (v as u32, slab)))
+            .flat_map(|(v, volume)| (0..volume.rows().div_ceil(SLAB)).map(move |slab| (v as u32, slab)))
             .collect();
         let run = |scan: &Scan| {
             jobs.par_iter()
                 .fold(
                     || Best::new(&order),
                     |mut best, (v, slab)| {
-                        scan(&self.volumes[*v as usize], *slab, &mut |entry, score| best.push(Hit { volume: *v, entry, score }));
+                        scan(volumes[*v as usize], *slab, &mut |entry, score| best.push(Hit { volume: *v, entry, score }));
                         best
                     },
                 )
@@ -216,7 +216,7 @@ impl Needle {
     fn each(&self, volume: &VolumeIndex, slab: usize, mut visit: impl FnMut(EntryId, usize)) {
         let starts = &volume.table.name_start;
         for candidates in volume.skip.candidates(slab, &self.rows) {
-            let last = candidates.end.min(volume.len());
+            let last = candidates.end.min(volume.rows());
             let end = starts[last] as usize;
             let mut entry = candidates.start;
             while entry < last {
@@ -273,10 +273,14 @@ impl<'q> Matcher<'q> {
                 }
             }),
             None => {
-                // Entry 0 is the root folder, which is never a result.
-                for entry in (slab * SLAB).max(1)..((slab + 1) * SLAB).min(volume.len()) {
-                    if let Some(score) = self.rate(volume, entry as EntryId, None, floor.load(Relaxed)) {
-                        found(entry as EntryId, score);
+                // Entry 0 is the root folder, which is never a result. Deleted entries need this
+                // check only here: they have no name in which a needle could be found.
+                for entry in (slab * SLAB).max(1)..((slab + 1) * SLAB).min(volume.rows()) {
+                    let entry = entry as EntryId;
+                    if !volume.is_gone(entry)
+                        && let Some(score) = self.rate(volume, entry, None, floor.load(Relaxed))
+                    {
+                        found(entry, score);
                     }
                 }
             }
@@ -480,7 +484,7 @@ fn coverage(typed: usize, name: usize) -> i32 {
 }
 
 struct Order<'a> {
-    catalog: &'a Catalog,
+    volumes: &'a [&'a VolumeIndex],
     sort: Sort,
     reverse: bool,
     keep: usize,
@@ -493,7 +497,7 @@ impl Order<'_> {
     /// `Less` means `a` is listed before `b`. Ties are broken by position, so the order never
     /// depends on how the work was divided between threads.
     fn compare(&self, a: &Hit, b: &Hit) -> Ordering {
-        let (va, vb) = (self.catalog.volume(a), self.catalog.volume(b));
+        let (va, vb) = (self.volumes[a.volume as usize], self.volumes[b.volume as usize]);
         let by_name = || va.folded_name(a.entry).cmp(vb.folded_name(b.entry));
         let order = match self.sort {
             Sort::Relevance => b.score.cmp(&a.score).then_with(|| vb.modified(b.entry).cmp(&va.modified(a.entry))),
@@ -573,7 +577,7 @@ impl<'a> Best<'a> {
 mod tests {
     use super::*;
     use crate::index::tests::{ROOT_KEY, dir, file, meta};
-    use crate::index::{Builder, flag};
+    use crate::index::{Builder, Skip, flag};
     use crate::synth::{self, Random};
     use crate::time::FixedZone;
 
@@ -606,7 +610,7 @@ mod tests {
         file(&mut d, music, "holiday.mp3", 9 << 20, NOW - 2 * 86_400, 0);
         let mut d_meta = meta("D:\\");
         d_meta.label = "Media".into();
-        Catalog { volumes: vec![c.finish(meta("C:\\"), &[]).0, d.finish(d_meta, &[]).0] }
+        Catalog { volumes: vec![c.finish(meta("C:\\"), Skip::default()).0, d.finish(d_meta, Skip::default()).0] }
     }
 
     fn options() -> Options {
@@ -722,7 +726,7 @@ mod tests {
         file(&mut b, ROOT_KEY, "note from the future.txt", 1, NOW + 400 * 86_400, 0);
         file(&mut b, ROOT_KEY, "note from last week.txt", 1, NOW - 8 * 86_400, 0);
         file(&mut b, ROOT_KEY, "note a minute ahead.txt", 1, NOW + 60, 0);
-        let c = Catalog { volumes: vec![b.finish(meta("C:\\"), &[]).0] };
+        let c = Catalog { volumes: vec![b.finish(meta("C:\\"), Skip::default()).0] };
         assert_eq!(names(&c, "note", &options())[..2], ["note a minute ahead.txt", "note from last week.txt"]);
         let by_date = names(&c, "", &Options { sort: Sort::Modified, ..options() });
         assert_eq!((by_date.len(), by_date[3].as_str()), (4, "note without date.txt"));
@@ -811,7 +815,7 @@ mod tests {
         let starts = |text: &str| {
             let mut b = Builder::new(ROOT_KEY);
             file(&mut b, ROOT_KEY, text, 0, 0, 0);
-            let index = b.finish(meta("C:\\"), &[]).0;
+            let index = b.finish(meta("C:\\"), Skip::default()).0;
             let name = Name::of(&index, 1);
             (0..text.len()).filter(|at| name.starts_word(*at)).collect::<Vec<_>>()
         };

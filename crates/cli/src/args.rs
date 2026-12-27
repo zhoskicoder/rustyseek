@@ -14,6 +14,15 @@ impl Args {
         self.0.len() < before
     }
 
+    /// Takes the first word out of the list if it is this one.
+    pub fn first_is(&mut self, word: &str) -> bool {
+        let is = self.0.first().is_some_and(|first| first == word);
+        if is {
+            self.0.remove(0);
+        }
+        is
+    }
+
     /// Takes an option and its value out of the list.
     pub fn value(&mut self, name: &str) -> Result<Option<String>, String> {
         let Some(at) = self.0.iter().position(|a| a == name) else { return Ok(None) };
@@ -75,6 +84,8 @@ mod tests {
         assert_eq!(a.value("--sort").unwrap().as_deref(), Some("size"));
         assert!(a.flag("--reverse") && !a.flag("--reverse"));
         assert_eq!(a.text().unwrap(), "annual report");
+        let mut b = args("live --idle 3");
+        assert!(!b.first_is("--idle") && b.first_is("live") && b.first_is("--idle"));
         assert!(args("x --nonsense").text().is_err());
         assert!(args("x -n").number("-n").is_err());
         assert!(args("-n five").number("-n").is_err());

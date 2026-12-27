@@ -16,8 +16,8 @@ use rustyseek_ntfs::runs::Run;
 use rustyseek_win::WindowsZone;
 
 use crate::args::Args;
-use crate::data;
 use crate::show::{Out, bytes, count, millis};
+use crate::{data, live};
 
 const HELP: &str = "\
 rsk bench                       Time searches on your own index
@@ -26,6 +26,13 @@ rsk bench                       Time searches on your own index
   --words FILE                    time the lines of a text file; prints CSV: query,found,milliseconds
 rsk bench mft --files COUNT     Write a made-up NTFS file table to a temporary file on the
                                 system drive, then time reading and indexing it
+rsk bench edits --files COUNT   Time changes to an index of COUNT made-up files, in memory only
+rsk bench live                  Follow the drive with the temporary folder, create, rename and
+                                delete files there, and time how long searches take to notice
+  --folders                       watch folders instead of the change journal
+  --rounds COUNT                  files to try one at a time (default 100)
+  --burst COUNT                   files to create at once (default 10,000)
+  --idle SECONDS                  how long to measure the processor time while doing nothing
 ";
 
 /// Typical searches: common and rare words, two words, other scripts, filters, paths and typos.
@@ -59,6 +66,9 @@ pub fn run(mut args: Args, out: &mut Out) -> Result<(), String> {
         out.line(HELP);
         return Ok(());
     }
+    if args.first_is("live") {
+        return live::bench_live(args, out);
+    }
     let files = args.number("--files")?;
     if let Some(threads) = args.number("--threads")? {
         rayon::ThreadPoolBuilder::new().num_threads(threads).build_global().map_err(|e| e.to_string())?;
@@ -67,6 +77,10 @@ pub fn run(mut args: Args, out: &mut Out) -> Result<(), String> {
     match args.text()?.as_str() {
         "" => {}
         "mft" => return bench_mft(files.unwrap_or(1_000_000), out),
+        "edits" => {
+            live::bench_edits(files.unwrap_or(1_000_000), out);
+            return Ok(());
+        }
         other => return Err(format!("unknown benchmark '{other}'")),
     }
     let catalog = match files {
@@ -172,16 +186,7 @@ fn bench_mft(files: usize, out: &mut Out) -> Result<(), String> {
 
     const NO_BUFFERING: u32 = 0x2000_0000;
     let open = || OpenOptions::new().read(true).custom_flags(NO_BUFFERING).open(&path.0).map(Unbuffered);
-    let meta = VolumeMeta {
-        id: "bench".into(),
-        mount: "X:\\".into(),
-        label: String::new(),
-        file_system: "NTFS".into(),
-        source: Source::Mft,
-        scanned_at: unix_now(),
-        journal: None,
-        unreadable: Vec::new(),
-    };
+    let meta = VolumeMeta::new("bench", "X:\\", "NTFS", Source::Mft, unix_now());
     let before = rustyseek_win::memory();
     let mut times = Vec::new();
     for _ in 0..5 {

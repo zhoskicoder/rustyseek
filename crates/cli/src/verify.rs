@@ -17,12 +17,13 @@ use rustyseek_core::index::Children;
 use rustyseek_core::time::filetime_to_unix;
 use rustyseek_core::{EntryId, Source, VolumeIndex, flag, name};
 use rustyseek_indexer::folders::{default_threads, verbatim};
+use rustyseek_win::WindowsZone;
 
 use crate::args::Args;
 use crate::data;
-use crate::show::{Out, count};
+use crate::show::{Out, count, date};
 
-/// Clocks and delayed writes make changes shortly before the scan look like changes after it.
+/// Clocks and delayed writes make changes shortly before that moment look like changes after it.
 const MARGIN: i64 = 5;
 
 pub fn run(args: Args, out: &mut Out) -> Result<(), String> {
@@ -42,11 +43,16 @@ pub fn run(args: Args, out: &mut Out) -> Result<(), String> {
             count(check.folders.into_inner()),
             started.elapsed().as_secs_f64()
         ));
-        out.line(&format!("      {} differences explained by changes since the scan", count(check.explained.into_inner())));
+        out.line(&format!(
+            "      {} differences explained by changes after {}, when the index was up to date",
+            count(check.explained.into_inner()),
+            date(volume.meta.current_at, &WindowsZone)
+        ));
         out.line(&format!("      {} folders could not be listed, so their contents were not compared", count(check.unlisted.into_inner())));
         out.line(&format!(
-            "      {} entries with a size or date that Windows had not brought up to date everywhere",
-            count(late.len() as u64)
+            "      {} entries, {} of them folders, with a size or date that Windows had not brought up to date everywhere",
+            count(late.len() as u64),
+            count(check.late_folders.into_inner())
         ));
         list(&late, out);
         out.line(&format!("      {} unexplained differences", count(problems.len() as u64)));
@@ -80,6 +86,7 @@ struct Check<'a> {
     /// Entries where Windows itself disagrees about size or date. It may not update what a
     /// folder says about a file, or even the file's own date, until the last program closes it.
     late: Mutex<Vec<String>>,
+    late_folders: AtomicU64,
     problems: Mutex<Vec<String>>,
 }
 
@@ -93,6 +100,7 @@ impl<'a> Check<'a> {
             unlisted: AtomicU64::new(0),
             explained: AtomicU64::new(0),
             late: Mutex::default(),
+            late_folders: AtomicU64::new(0),
             problems: Mutex::default(),
         };
         let root = verbatim(&index.meta.mount);
@@ -119,7 +127,7 @@ impl<'a> Check<'a> {
             return;
         };
         self.folders.fetch_add(1, Relaxed);
-        for &entry in self.children.of(folder) {
+        for &entry in self.index.dir_of(folder).map_or(&[][..], |dir| self.children.of(dir)) {
             self.compared.fetch_add(1, Relaxed);
             let name = self.index.name(entry);
             let child = path.join(std::ffi::OsString::from_wide(&name::to_utf16(&name)));
@@ -127,11 +135,14 @@ impl<'a> Check<'a> {
                 self.difference(&path, &child, "is in the index but not on the drive");
                 continue;
             };
-            if !self.agrees(entry, &listed) {
-                // A listing can be out of date for files that are open or have several names;
-                // the file itself knows better.
+            // A listing can be out of date for files that are open or have several names, and for
+            // folders in which something has changed. They know better themselves, and so should
+            // an index, unless it was made from listings.
+            let agrees = self.agrees(entry, &listed);
+            if !agrees || self.index.is_dir(entry) && self.index.meta.source == Source::Mft {
                 match fs::symlink_metadata(&child) {
                     Ok(actual) => self.compare(entry, &path, &child, &actual),
+                    Err(_) if agrees => {}
                     Err(_) => self.difference(&path, &child, "differs and cannot be opened"),
                 }
             }
@@ -166,6 +177,7 @@ impl<'a> Check<'a> {
         // be older than the date in the file table.
         let stale_folder = self.index.meta.source == Source::Mft && self.index.is_dir(entry);
         if self.same_kind(entry, actual) && (modified >= self.index.modified(entry) || stale_folder) {
+            self.late_folders.fetch_add(self.index.is_dir(entry).into(), Relaxed);
             push(&self.late, format!("{} {what}", plain(path)));
         } else {
             self.difference(folder, path, &what);
@@ -186,11 +198,11 @@ impl<'a> Check<'a> {
     }
 
     fn is_new(&self, modified: u32) -> bool {
-        i64::from(modified) >= self.index.meta.scanned_at - MARGIN
+        i64::from(modified) >= self.index.meta.current_at - MARGIN
     }
 
-    /// Records a difference, unless the folder has changed since the scan. Adding, removing or
-    /// renaming anything updates the date of the folder that contains it.
+    /// Records a difference, unless the folder has changed since the index was up to date. Adding,
+    /// removing or renaming anything updates the date of the folder that contains it.
     fn difference(&self, folder: &Path, path: &Path, what: &str) {
         let changed =
             |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| self.is_new(filetime_to_unix(m.last_write_time().max(m.creation_time()))));
@@ -216,7 +228,7 @@ mod tests {
     use super::*;
     use std::os::windows::fs::OpenOptionsExt;
     use std::process::Command;
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime};
 
     use rustyseek_core::VolumeMeta;
     use rustyseek_indexer::{Progress, folders, unix_now};
@@ -245,18 +257,15 @@ mod tests {
         for name in ["same", "gone", "older", "grown", "hidden", "renamed", r"inside\same"] {
             fs::write(at(name), b"1234").unwrap();
         }
-        let mount = format!("{}\\", folder.0.display());
-        let meta = VolumeMeta {
-            id: "test".into(),
-            mount: mount.clone(),
-            label: String::new(),
-            file_system: "NTFS".into(),
-            source: Source::Folders,
-            // As if the scan came after the changes below, so that they cannot be excused by it.
-            scanned_at: unix_now() + 3600,
-            journal: None,
-            unreadable: Vec::new(),
+        let yesterday = SystemTime::now() - Duration::from_secs(86_400);
+        let set_folder_date = |date| {
+            let folder = fs::File::options().access_mode(0x100).custom_flags(0x0200_0000).open(at("inside")).unwrap();
+            folder.set_modified(date).unwrap();
         };
+        set_folder_date(yesterday);
+        let mount = format!("{}\\", folder.0.display());
+        // As if the scan came after the changes below, so that they cannot be excused by it.
+        let meta = VolumeMeta::new("test", mount.clone(), "NTFS", Source::Folders, unix_now() + 3600);
         let mut index = folders::scan(&mount, meta, 4, &Progress::default());
 
         let check = Check::of(&index);
@@ -287,19 +296,25 @@ mod tests {
         assert!(late.len() == 1 && late[0].starts_with("grown has size 6,"), "{late:#?}");
 
         // An older folder date is an error of a folder scan, but the file table can know better.
-        let inside = fs::File::options().access_mode(0x100).custom_flags(0x0200_0000).open(at("inside")).unwrap();
-        let was = inside.metadata().unwrap().modified().unwrap();
-        inside.set_modified(date - Duration::from_secs(86_400)).unwrap();
+        set_folder_date(yesterday - Duration::from_secs(3_600));
         let count = |check: &Check| (check.problems.lock().unwrap().len(), check.late.lock().unwrap().len());
         assert_eq!(count(&Check::of(&index)), (6, 1));
         index.meta.source = Source::Mft;
         assert_eq!(count(&Check::of(&index)), (5, 2));
-        inside.set_modified(was).unwrap();
+
+        // A new file gives its folder another date, which the folder above may not know yet.
+        set_folder_date(yesterday);
+        assert_eq!(count(&Check::of(&index)), (5, 1));
+        fs::write(at(r"inside\new"), b"1").unwrap();
+        let check = Check::of(&index);
+        assert_eq!(count(&check), (6, 2));
+        assert!(sorted(&check.late, &folder)[1].starts_with("inside has size 0,"));
+        assert_eq!(check.late_folders.load(Relaxed), 1);
 
         // After an earlier scan, the same differences are changes.
-        index.meta.scanned_at = unix_now() - 3600;
+        index.meta.current_at = unix_now() - 3600;
         let check = Check::of(&index);
         assert!(sorted(&check.problems, &folder).is_empty() && sorted(&check.late, &folder).is_empty());
-        assert_eq!(check.explained.load(Relaxed), 6);
+        assert_eq!(check.explained.load(Relaxed), 8);
     }
 }

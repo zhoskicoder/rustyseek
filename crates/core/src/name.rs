@@ -17,7 +17,7 @@ pub fn push_utf16le(out: &mut Vec<u8>, name: &[u8]) {
     let start = out.len();
     let (units, _) = name.as_chunks::<2>();
     for pair in units {
-        if pair[1] != 0 || pair[0] >= 0x80 {
+        if pair[1] != 0 || pair[0] >= 0x80 || pair[0] == 0 {
             out.truncate(start);
             push_utf16(out, units.iter().map(|unit| u16::from_le_bytes(*unit)));
             return;
@@ -26,10 +26,11 @@ pub fn push_utf16le(out: &mut Vec<u8>, name: &[u8]) {
     }
 }
 
-/// Appends a UTF-16 name to `out`.
+/// Appends a UTF-16 name to `out`. A null, which only a damaged disk can contain, becomes `?`.
 pub fn push_utf16(out: &mut Vec<u8>, units: impl IntoIterator<Item = u16>) {
     for unit in char::decode_utf16(units) {
         match unit {
+            Ok('\0') => out.push(b'?'),
             Ok(c) => push_code_point(out, c as u32),
             Err(lone) => push_code_point(out, lone.unpaired_surrogate() as u32),
         }
@@ -68,15 +69,12 @@ pub fn fold(bytes: &mut [u8]) -> Vec<u64> {
     /// Blocks of 64 bytes per unit of parallel work.
     const PART: usize = 1 << 10;
     let mut capitals = vec![0u64; bytes.len().div_ceil(64)];
-    bytes.par_chunks_mut(64 * PART).zip(capitals.par_chunks_mut(PART)).for_each(|(bytes, capitals)| {
-        for (block, bits) in bytes.chunks_mut(64).zip(capitals) {
-            for (i, byte) in block.iter_mut().enumerate() {
-                let capital = byte.is_ascii_uppercase();
-                *bits |= u64::from(capital) << i;
-                *byte |= u8::from(capital) << 5;
-            }
-        }
-    });
+    if bytes.len() <= 64 * PART {
+        // Handing a single name to other threads would take far longer than doing it here.
+        fold_ascii(bytes, &mut capitals);
+    } else {
+        bytes.par_chunks_mut(64 * PART).zip(capitals.par_chunks_mut(PART)).for_each(|(bytes, capitals)| fold_ascii(bytes, capitals));
+    }
     let mut at = 0;
     while let Some(next) = next_non_ascii(bytes, at) {
         let (cp, len) = decode(&bytes[next..]);
@@ -88,6 +86,16 @@ pub fn fold(bytes: &mut [u8]) -> Vec<u64> {
         at = next + len;
     }
     capitals
+}
+
+fn fold_ascii(bytes: &mut [u8], capitals: &mut [u64]) {
+    for (block, bits) in bytes.chunks_mut(64).zip(capitals) {
+        for (i, byte) in block.iter_mut().enumerate() {
+            let capital = byte.is_ascii_uppercase();
+            *bits |= u64::from(capital) << i;
+            *byte |= u8::from(capital) << 5;
+        }
+    }
 }
 
 /// Appends the original spelling of a folded name to `out`. `is_capital` looks up the bit for a

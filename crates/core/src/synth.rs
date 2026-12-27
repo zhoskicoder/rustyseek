@@ -1,6 +1,6 @@
 //! Made-up volumes for tests and for benchmarks at sizes a PC may not have.
 
-use crate::index::{Builder, Key, NewEntry, Source, VolumeIndex, VolumeMeta, flag};
+use crate::index::{Builder, Key, NewEntry, Skip, Source, VolumeIndex, VolumeMeta, flag};
 
 /// SplitMix64: a small, fast generator whose output depends only on the seed.
 pub struct Random(u64);
@@ -153,16 +153,10 @@ pub fn volume(entries: usize, seed: u64) -> VolumeIndex {
         }
     }
     let meta = VolumeMeta {
-        id: format!("synthetic {entries}/{seed}"),
-        mount: "S:\\".into(),
         label: "Synthetic".into(),
-        file_system: "none".into(),
-        source: Source::Mft,
-        scanned_at: NOW as i64,
-        journal: None,
-        unreadable: Vec::new(),
+        ..VolumeMeta::new(format!("synthetic {entries}/{seed}"), "S:\\", "none", Source::Mft, NOW as i64)
     };
-    builder.finish(meta, &[]).0
+    builder.finish(meta, Skip::default()).0
 }
 
 #[cfg(test)]

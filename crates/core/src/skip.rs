@@ -7,12 +7,14 @@
 //!
 //! Sequences are hashed to 2048 rows; a collision only means reading a block in vain. 64 blocks
 //! form a slab, whose bits for one row are a single machine word. New entries only affect the
-//! last slab. The cost is 8 bytes per entry.
+//! last slab. Deleted entries leave their bits behind until the index is compacted, which costs
+//! a little time but never hides anything. The map takes 8 bytes per entry.
 
 use std::ops::Range;
 
 use rayon::prelude::*;
 
+use crate::index::make_room;
 use crate::name::SEPARATOR;
 
 const BLOCK: usize = 32;
@@ -20,7 +22,7 @@ const BLOCK: usize = 32;
 pub const SLAB: usize = 64 * BLOCK;
 const ROWS: usize = 2048;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct SkipMap {
     /// One word per row and slab; the rows of a slab are adjacent.
     words: Vec<u64>,
@@ -30,6 +32,16 @@ fn row(sequence: &[u8]) -> usize {
     // Starting with 1 keeps pairs and triples apart.
     let code = sequence.iter().fold(1, |code: u32, byte| code << 8 | u32::from(*byte));
     (code.wrapping_mul(0x9E37_79B1) >> (32 - ROWS.trailing_zeros())) as usize
+}
+
+/// Notes in one slab that `bytes` occur in a block. They begin and end with a separator.
+fn mark(slab: &mut [u64], block: usize, bytes: &[u8]) {
+    debug_assert!(bytes[0] == SEPARATOR && bytes[bytes.len() - 1] == SEPARATOR);
+    for sequence in bytes.windows(3) {
+        slab[row(sequence)] |= 1 << block;
+        slab[row(&sequence[..2])] |= 1 << block;
+    }
+    slab[row(&bytes[bytes.len() - 2..])] |= 1 << block;
 }
 
 /// The rows that a byte sequence needs. Empty for a single byte, which fits every block.
@@ -53,16 +65,20 @@ impl SkipMap {
                     break;
                 }
                 let last = (first + BLOCK).min(entries);
-                let bytes = &names[starts[first] as usize - 1..starts[last] as usize];
-                debug_assert!(bytes[0] == SEPARATOR && bytes[bytes.len() - 1] == SEPARATOR);
-                for sequence in bytes.windows(3) {
-                    words[row(sequence)] |= 1 << block;
-                    words[row(&sequence[..2])] |= 1 << block;
-                }
-                words[row(&bytes[bytes.len() - 2..])] |= 1 << block;
+                mark(words, block, &names[starts[first] as usize - 1..starts[last] as usize]);
             }
         });
         Self { words }
+    }
+
+    /// Adds an entry behind all others. `bytes` is its name with the separators around it.
+    pub fn push(&mut self, entry: usize, bytes: &[u8]) {
+        let slab = entry / SLAB * ROWS;
+        if self.words.len() < slab + ROWS {
+            make_room(&mut self.words, ROWS);
+            self.words.resize(slab + ROWS, 0);
+        }
+        mark(&mut self.words[slab..slab + ROWS], entry % SLAB / BLOCK, bytes);
     }
 
     /// The entries of a slab whose blocks contain all `rows`, as ranges in ascending order.
@@ -79,6 +95,11 @@ impl SkipMap {
             let start = slab * SLAB + first as usize * BLOCK;
             Some(start..start + count as usize * BLOCK)
         })
+    }
+
+    /// Prepares for this many more entries.
+    pub fn make_room(&mut self, entries: usize) {
+        make_room(&mut self.words, entries.div_ceil(SLAB) * ROWS);
     }
 
     pub fn heap_bytes(&self) -> usize {

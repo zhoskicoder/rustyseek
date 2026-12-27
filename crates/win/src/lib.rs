@@ -6,6 +6,10 @@
 
 mod clock;
 mod device;
+mod drives;
+mod events;
+mod folders;
+mod journal;
 mod process;
 mod security;
 mod volumes;
@@ -13,10 +17,14 @@ mod volumes;
 use std::io;
 
 pub use clock::WindowsZone;
-pub use device::{Bus, Device, JournalPosition, journal_position, open_volume};
-pub use process::{Memory, is_elevated, memory};
+pub use device::{Bus, Device, open_folder, open_volume};
+pub use drives::{DriveWatch, ReleaseWatch};
+pub use events::{Event, wait};
+pub use folders::{Action, FolderWatch, Found, News, find};
+pub use journal::{Journal, JournalInfo, folder_date, journal_info, read_file_record};
+pub use process::{Memory, before_exit, cpu_time, is_elevated, memory};
 pub use security::create_private_dir;
-pub use volumes::{Details, Kind, Volume, volumes};
+pub use volumes::{Details, Kind, Place, Volume, places, volumes};
 
 /// Null-terminated UTF-16, as Windows expects it.
 fn wide(text: &str) -> Vec<u16> {
@@ -48,6 +56,8 @@ pub fn explain(error: &io::Error) -> String {
         Some(53 | 64 | 67 | 1231) => "the network location cannot be reached",
         Some(1005) => "no recognised file system",
         Some(1117) => "the drive reported an I/O error",
+        Some(1178 | 1179) => "it no longer keeps a change journal",
+        Some(1181) => "older changes have been overwritten",
         Some(1392) => "damaged folder",
         Some(1920) => "cannot be accessed by Windows",
         Some(-2_144_272_384) => "locked by BitLocker",

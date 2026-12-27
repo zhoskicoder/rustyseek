@@ -4,11 +4,10 @@
 //! that only administrators can open. An index built without them contains only what the user can
 //! see anyway and goes into the user's own profile.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use rustyseek_core::{Catalog, store};
-
-const EXTENSION: &str = "rsk";
+use rustyseek_indexer::EXTENSION;
 
 fn folder() -> Result<PathBuf, String> {
     let (variable, what) = if rustyseek_win::is_elevated() { ("ProgramData", "shared") } else { ("LOCALAPPDATA", "user") };
@@ -21,14 +20,6 @@ pub fn folder_for_writing() -> Result<PathBuf, String> {
     let made = if rustyseek_win::is_elevated() { rustyseek_win::create_private_dir(&folder) } else { std::fs::create_dir_all(&folder) };
     made.map_err(|e| format!("cannot use {}: {e}", folder.display()))?;
     Ok(folder)
-}
-
-/// The volume's GUID, or its root path, reduced to characters that are safe in a file name.
-pub fn file_for(folder: &Path, volume_id: &str) -> PathBuf {
-    let id = volume_id.trim_start_matches(r"\\?\Volume").trim_matches(['{', '}', '\\']);
-    let name: String =
-        id.trim_end_matches(['}', '\\']).chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
-    folder.join(name).with_extension(EXTENSION)
 }
 
 fn index_files() -> Result<Vec<PathBuf>, String> {
@@ -46,7 +37,7 @@ fn index_files() -> Result<Vec<PathBuf>, String> {
 /// Loads the index of every drive that is connected now. Notices about others go to stderr.
 pub fn load() -> Result<Catalog, String> {
     let volumes = rustyseek_win::volumes().map_err(|e| format!("cannot list the drives: {e}"))?;
-    let mut catalog = Catalog::default();
+    let mut catalog = Catalog { volumes: Vec::new() };
     let mut skipped = 0;
     for file in index_files()? {
         match store::load(&file) {
@@ -88,20 +79,4 @@ pub fn clear() -> Result<usize, String> {
     }
     let _ = std::fs::remove_dir(folder()?);
     Ok(files.len())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn index_files_are_named_after_the_volume() {
-        let folder = Path::new("X");
-        assert_eq!(
-            file_for(folder, r"\\?\Volume{5d42e16b-0000-0000-0000-100800000000}\"),
-            folder.join("5d42e16b-0000-0000-0000-100800000000.rsk")
-        );
-        assert_eq!(file_for(folder, r"Z:\"), folder.join("Z_.rsk"));
-        assert_eq!(file_for(folder, r"\\server\share\..\x\"), folder.join("server_share____x.rsk"));
-    }
 }

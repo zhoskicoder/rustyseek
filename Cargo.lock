@@ -105,6 +105,7 @@ dependencies = [
 name = "rustyseek-indexer"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "rayon",
  "rustyseek-core",
  "rustyseek-ntfs",
@@ -119,6 +120,7 @@ version = "0.1.0"
 name = "rustyseek-win"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "rustyseek-core",
  "windows-sys",
 ]

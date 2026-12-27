@@ -9,6 +9,7 @@
 pub mod boot;
 #[cfg(any(test, feature = "image-builder"))]
 pub mod image;
+pub mod journal;
 pub mod mft;
 pub mod record;
 pub mod runs;

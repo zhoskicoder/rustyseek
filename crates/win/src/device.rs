@@ -7,11 +7,10 @@ use std::ptr::null_mut;
 use windows_sys::Win32::Storage::FileSystem as fs;
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
-    FSCTL_QUERY_USN_JOURNAL, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_ID, StorageDeviceProperty,
-    StorageDeviceSeekPenaltyProperty,
+    IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_ID, StorageDeviceProperty, StorageDeviceSeekPenaltyProperty,
 };
 
-const SHARE_ALL: u32 = fs::FILE_SHARE_READ | fs::FILE_SHARE_WRITE | fs::FILE_SHARE_DELETE;
+pub(crate) const SHARE_ALL: u32 = fs::FILE_SHARE_READ | fs::FILE_SHARE_WRITE | fs::FILE_SHARE_DELETE;
 
 /// How a drive is connected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,26 +57,15 @@ pub fn open_volume(volume: &str) -> io::Result<File> {
     OpenOptions::new().read(true).share_mode(SHARE_ALL).custom_flags(fs::FILE_FLAG_NO_BUFFERING).open(device_path(volume))
 }
 
-/// Where the change journal of an NTFS volume currently ends.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct JournalPosition {
-    pub id: u64,
-    pub next_usn: i64,
-}
-
-/// Fails if the volume keeps no journal. `volume` comes from [`open_volume`].
-pub fn journal_position(volume: &File) -> io::Result<JournalPosition> {
-    let mut data = [0; 56];
-    if control(volume, FSCTL_QUERY_USN_JOURNAL, &[], &mut data)? < data.len() {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    let number = |at: usize| u64::from_le_bytes(std::array::from_fn(|i| data[at + i]));
-    Ok(JournalPosition { id: number(0), next_usn: number(16) as i64 })
+/// Opens a folder without the right to do anything with it. That is enough to be told when Windows
+/// wants its drive back.
+pub fn open_folder(path: &str) -> io::Result<File> {
+    OpenOptions::new().access_mode(fs::FILE_READ_ATTRIBUTES).share_mode(SHARE_ALL).custom_flags(fs::FILE_FLAG_BACKUP_SEMANTICS).open(path)
 }
 
 /// `\\?\Volume{...}\` and `C:\` name the root folder; without the final backslash, and with the
 /// device prefix, they name the volume itself.
-fn device_path(volume: &str) -> String {
+pub(crate) fn device_path(volume: &str) -> String {
     let name = volume.trim_end_matches('\\');
     if name.starts_with(r"\\") { name.into() } else { format!(r"\\.\{name}") }
 }
@@ -98,13 +86,13 @@ fn field(bytes: &[u8], at: usize) -> Option<u32> {
 
 /// Sends a request to a device driver and returns the number of bytes received.
 ///
-/// Private because it is only sound for requests whose buffers are plain data; a request that
-/// expects addresses inside its input could make the driver write anywhere.
-fn control(device: &File, code: u32, input: &[u8], output: &mut [u8]) -> io::Result<usize> {
+/// Private to this crate because it is only sound for requests whose buffers are plain data; a
+/// request that expects addresses inside its input could make the driver write anywhere.
+pub(crate) fn control(device: &File, code: u32, input: &[u8], output: &mut [u8]) -> io::Result<usize> {
     let mut written = 0;
     // SAFETY: the handle is open and not overlapped, so the call finishes before returning. Both
-    // buffers are valid for the lengths given. The requests used in this module exchange plain
-    // data and are copied by the kernel, so the buffers need no particular alignment.
+    // buffers are valid for the lengths given. The requests sent by this crate exchange plain
+    // data. Windows checks the buffers itself and refuses one that is not aligned as it needs.
     let ok = unsafe {
         DeviceIoControl(
             device.as_raw_handle(),

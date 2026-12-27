@@ -43,28 +43,54 @@ pub struct Details {
     pub free: u64,
 }
 
+/// What Windows knows about a volume without touching the drive, so that finding this out cannot
+/// wake it up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Place {
+    /// See [`Volume::id`].
+    pub id: String,
+    /// See [`Volume::mounts`].
+    pub mounts: Vec<String>,
+    pub kind: Kind,
+}
+
 /// Lists every volume Windows knows about, including those without a drive letter, and network
 /// drives. Drive letters made with `subst` are left out; their files belong to another volume.
-pub fn volumes() -> io::Result<Vec<Volume>> {
-    let _quiet = QuietErrors::new();
-    let mut all: Vec<Volume> = volume_ids()?
+pub fn places() -> io::Result<Vec<Place>> {
+    let place = |id: String, mounts| Place { kind: kind(&id), id, mounts };
+    let mut all: Vec<Place> = volume_ids()?
         .into_iter()
         .map(|id| {
             let mounts = mount_points(&id).unwrap_or_default();
-            describe(id, mounts)
+            place(id, mounts)
         })
         .collect();
     // SAFETY: takes no arguments.
     let letters = unsafe { GetLogicalDrives() };
     for letter in (0..26u8).filter(|n| letters & 1 << n != 0).map(|n| (b'A' + n) as char) {
         let root = format!("{letter}:\\");
-        let known = all.iter().flat_map(|v| &v.mounts).any(|m| m.eq_ignore_ascii_case(&root));
+        let known = all.iter().flat_map(|place| &place.mounts).any(|m| m.eq_ignore_ascii_case(&root));
         if !known && !is_substitute(letter) {
-            all.push(describe(root.clone(), vec![root]));
+            all.push(place(root.clone(), vec![root]));
         }
     }
-    all.sort_by_key(|v| (v.mounts.is_empty(), v.mounts.first().cloned()));
+    all.sort_by_key(|place| (place.mounts.is_empty(), place.mounts.first().cloned()));
     Ok(all)
+}
+
+/// As [`places`], with everything there is to know about each volume.
+pub fn volumes() -> io::Result<Vec<Volume>> {
+    Ok(places()?.into_iter().map(Place::examine).collect())
+}
+
+impl Place {
+    /// Asks the drive itself. If it is a server that cannot be reached, this can take a minute.
+    pub fn examine(self) -> Volume {
+        let _quiet = QuietErrors::new();
+        let device = if self.kind == Kind::Network { Device::default() } else { Device::query(&self.id) };
+        let details = details(&wide(&self.id)).map_err(|error| crate::explain(&error));
+        Volume { id: self.id, mounts: self.mounts, kind: self.kind, device, details }
+    }
 }
 
 fn volume_ids() -> io::Result<Vec<String>> {
@@ -116,22 +142,17 @@ fn mount_points(id: &str) -> io::Result<Vec<String>> {
     Ok(mounts)
 }
 
-fn describe(id: String, mounts: Vec<String>) -> Volume {
-    let root = wide(&id);
+fn kind(id: &str) -> Kind {
+    let root = wide(id);
     // SAFETY: the path is null-terminated.
-    let kind = match unsafe { GetDriveTypeW(root.as_ptr()) } {
+    match unsafe { GetDriveTypeW(root.as_ptr()) } {
         2 => Kind::Removable,
         3 => Kind::Fixed,
         4 => Kind::Network,
         5 => Kind::Optical,
         6 => Kind::RamDisk,
         _ => Kind::Unknown,
-    };
-    // Asking an unreachable server for details can take a minute, so leave network drives alone
-    // until the user turns them on.
-    let device = if kind == Kind::Network { Device::default() } else { Device::query(&id) };
-    let details = details(&root).map_err(|error| crate::explain(&error));
-    Volume { id, mounts, kind, device, details }
+    }
 }
 
 fn details(root: &[u16]) -> io::Result<Details> {

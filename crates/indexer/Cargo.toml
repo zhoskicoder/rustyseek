@@ -12,6 +12,7 @@ publish.workspace = true
 rustyseek-core.workspace = true
 rustyseek-ntfs.workspace = true
 rustyseek-win.workspace = true
+bytemuck.workspace = true
 rayon.workspace = true
 
 [dev-dependencies]

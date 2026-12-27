@@ -11,17 +11,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-use rayon::Scope;
+use rayon::{Scope, ThreadPool};
 use rustyseek_core::index::Key;
 use rustyseek_core::time::filetime_to_unix;
-use rustyseek_core::{Builder, NewEntry, Source, Unreadable, VolumeIndex, VolumeMeta, flag, name};
+use rustyseek_core::{Builder, NewEntry, Skip, Source, Unreadable, VolumeIndex, VolumeMeta, flag, name};
 use rustyseek_win::explain;
 
 use crate::Progress;
 
-const HIDDEN: u32 = 0x2;
-const SYSTEM: u32 = 0x4;
-const REPARSE_POINT: u32 = 0x400;
 /// Listing such a folder would make a cloud provider download its contents list.
 const RECALL_ON_OPEN: u32 = 0x4_0000;
 
@@ -33,19 +30,24 @@ pub fn default_threads() -> usize {
 }
 
 /// Lists everything below `root`. Junctions and symbolic links are recorded but not followed.
-pub fn scan(root: &str, mut meta: VolumeMeta, threads: usize, progress: &Progress) -> VolumeIndex {
+pub fn scan(root: &str, meta: VolumeMeta, threads: usize, progress: &Progress) -> VolumeIndex {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build();
+    scan_with(pool.as_ref().ok(), verbatim(root), meta, progress)
+}
+
+/// As [`scan`], with threads that are already there. Searches use the threads that rayon provides
+/// by itself, so waiting for a drive should not happen on those.
+pub(crate) fn scan_with(pool: Option<&ThreadPool>, root: PathBuf, mut meta: VolumeMeta, progress: &Progress) -> VolumeIndex {
     meta.source = Source::Folders;
     let scan = Scan { builder: Mutex::new(Builder::new(ROOT)), unreadable: Mutex::default(), next_dir: AtomicU32::new(1), progress };
-    let root = verbatim(root);
-    // The current thread is a poor worker: it would only wait.
-    match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
-        Ok(pool) => pool.scope(|scope| scan.visit(scope, root, ROOT)),
-        Err(_) => rayon::scope(|scope| scan.visit(scope, root, ROOT)),
+    match pool {
+        Some(pool) => pool.scope(|scope| scan.visit(scope, root, ROOT)),
+        None => rayon::scope(|scope| scan.visit(scope, root, ROOT)),
     }
     meta.unreadable = scan.unreadable.into_inner().unwrap_or_else(|e| e.into_inner());
     meta.unreadable.sort_by(|a, b| a.path.cmp(&b.path));
     let builder = scan.builder.into_inner().unwrap_or_else(|e| e.into_inner());
-    builder.finish(meta, &[]).0
+    builder.finish(meta, Skip::default()).0
 }
 
 struct Scan<'a> {
@@ -65,6 +67,9 @@ struct Row {
 
 impl Scan<'_> {
     fn visit<'s>(&'s self, scope: &Scope<'s>, folder: PathBuf, key: Key) {
+        if self.progress.is_stopped() {
+            return;
+        }
         let listing = match fs::read_dir(&folder) {
             Ok(listing) => listing,
             Err(error) => return self.report(&folder, &error),
@@ -83,19 +88,11 @@ impl Scan<'_> {
             };
             name::push_utf16(&mut names, entry.file_name().encode_wide());
             let attributes = metadata.file_attributes();
-            let mut flags = 0;
-            for (bit, value) in [(HIDDEN, flag::HIDDEN), (SYSTEM, flag::SYSTEM), (REPARSE_POINT, flag::REPARSE)] {
-                if attributes & bit != 0 {
-                    flags |= value;
-                }
-            }
+            let flags = flags_of(attributes);
             let mut entry_key = Key { number: 0, sequence: 0 };
-            // `is_dir` is false for links to folders, which is what keeps the scan from going
-            // round in circles.
-            if metadata.is_dir() || metadata.file_attributes() & 0x10 != 0 {
-                flags |= flag::DIR;
+            if flags & flag::DIR != 0 {
                 entry_key.number = self.next_dir.fetch_add(1, Relaxed);
-                if metadata.is_dir() && attributes & RECALL_ON_OPEN == 0 {
+                if may_enter(attributes, metadata.is_symlink()) {
                     let child = entry.path();
                     scope.spawn(move |scope| self.visit(scope, child, entry_key));
                 }
@@ -136,8 +133,20 @@ impl Scan<'_> {
             Some(share) => format!(r"\\{share}"),
             None => path.strip_prefix(r"\\?\").unwrap_or(&path).to_string(),
         };
-        self.unreadable.lock().unwrap_or_else(|e| e.into_inner()).push(Unreadable { path, reason: explain(error) });
+        self.unreadable.lock().unwrap_or_else(|e| e.into_inner()).push(Unreadable { path, reason: explain(error), record: None });
     }
+}
+
+/// Whether to look at what is in a folder. What is behind a link has a place of its own, and links
+/// could lead round in circles. Looking into some folders would download their contents.
+pub(crate) fn may_enter(attributes: u32, is_link: bool) -> bool {
+    attributes & 0x10 != 0 && !is_link && attributes & RECALL_ON_OPEN == 0
+}
+
+/// What the index keeps of the attributes of a file or folder.
+pub(crate) fn flags_of(attributes: u32) -> u8 {
+    let kept = [(0x2, flag::HIDDEN), (0x4, flag::SYSTEM), (0x10, flag::DIR), (0x400, flag::REPARSE)];
+    kept.iter().filter(|(bit, _)| attributes & bit != 0).fold(0, |flags, (_, value)| flags | value)
 }
 
 /// The form of a path that Windows takes literally, without its usual limit of 260 characters
@@ -169,16 +178,7 @@ mod tests {
 
         fn scan(&self) -> VolumeIndex {
             let mount = format!("{}\\", self.0.display());
-            let meta = VolumeMeta {
-                id: "test".into(),
-                mount: mount.clone(),
-                label: String::new(),
-                file_system: "NTFS".into(),
-                source: Source::Mft,
-                scanned_at: 0,
-                journal: None,
-                unreadable: Vec::new(),
-            };
+            let meta = VolumeMeta::new("test", mount.clone(), "NTFS", Source::Mft, 0);
             scan(&mount, meta, 8, &Progress::default())
         }
 

@@ -4,9 +4,13 @@
 //! its name. Names sit back to back in one table so that a search is a single pass over
 //! contiguous memory. A row refers to its folder by *directory number*, a dense numbering of the
 //! folders only: renaming or moving a folder touches one row, never its contents.
+//!
+//! [`crate::edit`] changes an index in place: new rows are added at the end, and rows of deleted
+//! files stay behind, empty, until the index is compacted.
 
 use std::collections::BTreeMap;
 
+use crate::edit::Tracker;
 use crate::name::{self, SEPARATOR};
 use crate::skip::SkipMap;
 
@@ -16,7 +20,7 @@ pub type DirId = u32;
 /// The volume's root folder is always entry 0 and directory 0. Its name is empty.
 pub const ROOT: EntryId = 0;
 
-const NONE: u32 = u32::MAX;
+pub(crate) const NONE: u32 = u32::MAX;
 
 /// Properties of an entry, combined in one byte.
 pub mod flag {
@@ -25,6 +29,8 @@ pub mod flag {
     pub const SYSTEM: u8 = 4;
     /// A link, junction, cloud placeholder or other special entry.
     pub const REPARSE: u8 = 8;
+    /// Deleted since the index was built. Such a row has no name left and is never a result.
+    pub const GONE: u8 = 16;
 }
 
 /// How an index was filled.
@@ -47,6 +53,8 @@ pub struct Journal {
 pub struct Unreadable {
     pub path: String,
     pub reason: String,
+    /// NTFS file record number, if that is what could not be read.
+    pub record: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,8 +68,28 @@ pub struct VolumeMeta {
     pub source: Source,
     /// Seconds since 1970, taken just before scanning began.
     pub scanned_at: i64,
+    /// Whatever happened on the drive before this is in the index: at first the same as
+    /// `scanned_at`, and later the last time that live updates had nothing left to do.
+    pub current_at: i64,
     pub journal: Option<Journal>,
     pub unreadable: Vec<Unreadable>,
+}
+
+impl VolumeMeta {
+    /// Describes a volume that is about to be scanned.
+    pub fn new(id: impl Into<String>, mount: impl Into<String>, file_system: impl Into<String>, source: Source, scanned_at: i64) -> Self {
+        Self {
+            id: id.into(),
+            mount: mount.into(),
+            label: String::new(),
+            file_system: file_system.into(),
+            source,
+            scanned_at,
+            current_at: scanned_at,
+            journal: None,
+            unreadable: Vec::new(),
+        }
+    }
 }
 
 /// What an entry inherits from the folders above it.
@@ -73,8 +101,20 @@ pub(crate) struct Place {
     pub depth: u8,
 }
 
-/// File sizes in four bytes each. The few files of 4 GB and more are kept separately.
-#[derive(Default, Debug, PartialEq, Eq)]
+impl Place {
+    /// The place inside a folder that is itself at `self`.
+    pub fn inside(self, flags: u8, folded_name: &[u8]) -> Self {
+        Self {
+            hidden: self.hidden || flags & flag::HIDDEN != 0,
+            penalty: self.penalty.max(folder_penalty(folded_name)),
+            depth: self.depth.saturating_add(1),
+        }
+    }
+}
+
+/// File sizes in four bytes each. The few files of 4 GB and more are kept separately. Folders have
+/// no size; their directory number is kept here instead.
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub(crate) struct Sizes {
     pub small: Vec<u32>,
     pub large: BTreeMap<EntryId, u64>,
@@ -83,14 +123,14 @@ pub(crate) struct Sizes {
 impl Sizes {
     const LARGE: u32 = u32::MAX;
 
-    fn get(&self, entry: usize) -> u64 {
+    pub fn get(&self, entry: usize) -> u64 {
         match self.small[entry] {
             Self::LARGE => self.large.get(&(entry as EntryId)).copied().unwrap_or(u64::from(Self::LARGE)),
             size => u64::from(size),
         }
     }
 
-    fn set(&mut self, entry: usize, size: u64) {
+    pub fn set(&mut self, entry: usize, size: u64) {
         match u32::try_from(size) {
             Ok(small) if small != Self::LARGE => {
                 if self.small[entry] == Self::LARGE {
@@ -105,14 +145,22 @@ impl Sizes {
         }
     }
 
-    fn push(&mut self, size: u64) {
+    pub fn push(&mut self, size: u64) {
         self.small.push(0);
         self.set(self.small.len() - 1, size);
     }
 }
 
+/// Makes room for `extra` more elements. The arrays of an index are most of the program's memory,
+/// so they grow by a sixteenth instead of doubling.
+pub(crate) fn make_room<T>(array: &mut Vec<T>, extra: usize) {
+    if array.capacity() - array.len() < extra {
+        array.reserve_exact(extra.max(array.len() / 16));
+    }
+}
+
 /// The arrays that are saved to disk. Everything else is derived from them.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Table {
     /// Names in lower case as WTF-8, each followed by [`SEPARATOR`]; a separator also precedes the
     /// first. While the index is being built, names have their original spelling.
@@ -133,6 +181,7 @@ pub(crate) struct Table {
     pub dir_security: Vec<u32>,
 }
 
+#[derive(Clone)]
 pub struct VolumeIndex {
     pub meta: VolumeMeta,
     pub(crate) table: Table,
@@ -140,30 +189,54 @@ pub struct VolumeIndex {
     pub(crate) places: Vec<Place>,
     /// The mount point in lower case without the final backslash: `c:`.
     pub(crate) root_name: Vec<u8>,
+    /// Rows and directory numbers of deleted files and folders.
+    pub(crate) gone: usize,
+    pub(crate) gone_dirs: usize,
+    /// Present while the index follows changes.
+    pub(crate) tracker: Option<Tracker>,
 }
 
 impl VolumeIndex {
     /// Checks the table and computes everything derived from it.
-    pub(crate) fn from_table(meta: VolumeMeta, table: Table) -> Result<Self, &'static str> {
+    pub(crate) fn from_table(meta: VolumeMeta, mut table: Table) -> Result<Self, &'static str> {
         table.check()?;
+        table.number_dirs()?;
+        let is_gone = |flags: &&u8| **flags & flag::GONE != 0;
+        let gone = table.flags.iter().filter(is_gone).count();
+        let gone_dirs = table.flags.iter().filter(is_gone).filter(|flags| **flags & flag::DIR != 0).count();
         let root_name = name::folded(meta.mount.trim_end_matches('\\'));
         let skip = SkipMap::new(&table.names, &table.name_start);
-        let mut this = Self { meta, table, skip, places: Vec::new(), root_name };
+        let mut this = Self { meta, table, skip, places: Vec::new(), root_name, gone, gone_dirs, tracker: None };
         this.places = this.derive_places()?;
         Ok(this)
     }
 
     /// Files and folders, including the root folder.
     pub fn len(&self) -> usize {
-        self.table.flags.len()
+        self.table.flags.len() - self.gone
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() <= 1
     }
 
+    /// Folders, including the root folder.
     pub fn dir_count(&self) -> usize {
-        self.table.dir_entry.len()
+        self.table.dir_entry.len() - self.gone_dirs
+    }
+
+    /// All rows, including those of deleted files. Every [`EntryId`] is below this.
+    pub fn rows(&self) -> usize {
+        self.table.flags.len()
+    }
+
+    /// Every file and folder except the root folder.
+    pub fn entries(&self) -> impl Iterator<Item = EntryId> + '_ {
+        (1..self.rows() as EntryId).filter(|entry| !self.is_gone(*entry))
+    }
+
+    pub(crate) fn is_gone(&self, entry: EntryId) -> bool {
+        self.flags(entry) & flag::GONE != 0
     }
 
     /// The name exactly as on disk, as WTF-8.
@@ -179,8 +252,7 @@ impl VolumeIndex {
     }
 
     pub(crate) fn folded_name(&self, entry: EntryId) -> &[u8] {
-        let at = entry as usize;
-        &self.table.names[self.table.name_start[at] as usize..self.table.name_start[at + 1] as usize - 1]
+        self.table.folded_name(entry)
     }
 
     /// Whether the character at this position of the name table is a capital on disk.
@@ -210,7 +282,41 @@ impl VolumeIndex {
 
     /// Size in bytes; zero for folders.
     pub fn size(&self, entry: EntryId) -> u64 {
-        self.table.size.get(entry as usize)
+        if self.is_dir(entry) { 0 } else { self.table.size.get(entry as usize) }
+    }
+
+    /// The directory number of a folder; `None` for a file.
+    pub fn dir_of(&self, entry: EntryId) -> Option<DirId> {
+        self.is_dir(entry).then(|| self.table.size.small[entry as usize])
+    }
+
+    /// The directory number of the folder that contains `entry`.
+    pub fn parent_dir(&self, entry: EntryId) -> DirId {
+        self.table.parent[entry as usize]
+    }
+
+    /// The entry of the folder with a certain directory number.
+    pub fn folder(&self, dir: DirId) -> EntryId {
+        self.table.dir_entry[dir as usize]
+    }
+
+    /// Whether a folder is, or is inside, another one.
+    pub fn is_inside(&self, folder: DirId, other: DirId) -> bool {
+        let mut at = folder;
+        while at != other && at != 0 {
+            at = self.parent_dir(self.folder(at));
+        }
+        at == other
+    }
+
+    /// The NTFS file record number, if the index was read from the file table.
+    pub fn record(&self, entry: EntryId) -> Option<u32> {
+        self.table.record.get(entry as usize).copied().filter(|record| *record != NONE)
+    }
+
+    /// The NTFS security ID of a folder, if the index was read from the file table.
+    pub fn security(&self, dir: DirId) -> Option<u32> {
+        self.table.dir_security.get(dir as usize).copied()
     }
 
     /// Last modification in seconds since 1970.
@@ -261,22 +367,21 @@ impl VolumeIndex {
 
     /// Groups every entry under its folder.
     pub fn children(&self) -> Children {
-        let mut start = vec![0u32; self.dir_count() + 1];
-        for parent in &self.table.parent[1..] {
-            start[*parent as usize + 1] += 1;
+        let mut start = vec![0u32; self.table.dir_entry.len() + 1];
+        for entry in self.entries() {
+            start[self.parent_dir(entry) as usize + 1] += 1;
         }
         for i in 1..start.len() {
             start[i] += start[i - 1];
         }
         let mut next = start.clone();
         let mut entries = vec![0; self.len() - 1];
-        for (i, parent) in self.table.parent[1..].iter().enumerate() {
-            let slot = &mut next[*parent as usize];
-            entries[*slot as usize] = i as EntryId + 1;
+        for entry in self.entries() {
+            let slot = &mut next[self.parent_dir(entry) as usize];
+            entries[*slot as usize] = entry;
             *slot += 1;
         }
-        let dir_of = self.table.dir_entry.iter().enumerate().map(|(dir, entry)| (*entry, dir as DirId)).collect();
-        Children { start, entries, dir_of }
+        Children { start, entries }
     }
 
     /// Bytes of memory held by this index.
@@ -298,13 +403,14 @@ impl VolumeIndex {
             + bytes(&t.dir_security)
             + bytes(&self.places)
             + self.skip.heap_bytes()
+            + self.tracker.as_ref().map_or(0, Tracker::heap_bytes)
     }
 
     pub fn name_bytes(&self) -> usize {
         self.table.names.len()
     }
 
-    fn derive_places(&self) -> Result<Vec<Place>, &'static str> {
+    pub(crate) fn derive_places(&self) -> Result<Vec<Place>, &'static str> {
         let dirs = &self.table.dir_entry;
         let mut places: Vec<Option<Place>> = vec![None; dirs.len()];
         // Windows marks the root folder of a system drive hidden; that must not hide the drive.
@@ -323,12 +429,7 @@ impl VolumeIndex {
                 dir = self.table.parent[dirs[dir] as usize] as usize;
             };
             while let Some(dir) = chain.pop() {
-                let entry = dirs[dir];
-                place = Place {
-                    hidden: place.hidden || self.flags(entry) & flag::HIDDEN != 0,
-                    penalty: place.penalty.max(folder_penalty(self.folded_name(entry))),
-                    depth: place.depth.saturating_add(1),
-                };
+                place = place.inside(self.flags(dirs[dir]), self.folded_name(dirs[dir]));
                 places[dir] = Some(place);
             }
         }
@@ -340,15 +441,11 @@ impl VolumeIndex {
 pub struct Children {
     start: Vec<u32>,
     entries: Vec<EntryId>,
-    dir_of: std::collections::HashMap<EntryId, DirId>,
 }
 
 impl Children {
-    pub fn of(&self, folder: EntryId) -> &[EntryId] {
-        match self.dir_of.get(&folder) {
-            Some(&dir) => &self.entries[self.start[dir as usize] as usize..self.start[dir as usize + 1] as usize],
-            None => &[],
-        }
+    pub fn of(&self, folder: DirId) -> &[EntryId] {
+        &self.entries[self.start[folder as usize] as usize..self.start[folder as usize + 1] as usize]
     }
 }
 
@@ -374,6 +471,11 @@ fn folder_penalty(folded_name: &[u8]) -> u8 {
 }
 
 impl Table {
+    pub fn folded_name(&self, entry: EntryId) -> &[u8] {
+        let at = entry as usize;
+        &self.names[self.name_start[at] as usize..self.name_start[at + 1] as usize - 1]
+    }
+
     /// Rejects a table whose arrays disagree, so that the rest of the code can index freely.
     fn check(&self) -> Result<(), &'static str> {
         let count = self.flags.len();
@@ -402,7 +504,85 @@ impl Table {
         {
             return Err("folder references are out of range");
         }
+        if self.flags[0] & flag::GONE != 0 {
+            return Err("the root folder is missing");
+        }
         Ok(())
+    }
+
+    /// Writes down the directory number of every folder in place of its size.
+    fn number_dirs(&mut self) -> Result<(), &'static str> {
+        const DAMAGED: &str = "folders are numbered wrongly";
+        for (dir, entry) in self.dir_entry.iter().enumerate() {
+            self.size.small[*entry as usize] = dir as DirId;
+        }
+        let numbered = self.dir_entry.iter().enumerate().all(|(dir, entry)| self.size.small[*entry as usize] == dir as DirId);
+        let folders = self.flags.iter().filter(|flags| **flags & flag::DIR != 0).count();
+        if numbered && folders == self.dir_entry.len() { Ok(()) } else { Err(DAMAGED) }
+    }
+
+    /// Closes the gaps left by rows marked [`flag::GONE`], moving the others down in place. Returns
+    /// the new number of each folder.
+    pub fn squeeze(&mut self) -> Vec<DirId> {
+        let mut new_dir = vec![NONE; self.dir_entry.len()];
+        let mut dirs = 0;
+        for dir in 0..self.dir_entry.len() {
+            if self.flags[self.dir_entry[dir] as usize] & flag::GONE == 0 {
+                new_dir[dir] = dirs as DirId;
+                if !self.dir_security.is_empty() {
+                    self.dir_security[dirs] = self.dir_security[dir];
+                }
+                dirs += 1;
+            }
+        }
+        let mut large = BTreeMap::new();
+        let (mut kept, mut end) = (0usize, 1usize);
+        for row in 0..self.flags.len() {
+            let name = self.name_start[row] as usize..self.name_start[row + 1] as usize;
+            if self.flags[row] & flag::GONE != 0 {
+                continue;
+            }
+            self.name_start[kept] = end as u32;
+            self.names.copy_within(name.clone(), end);
+            if !self.capitals.is_empty() {
+                move_bits(&mut self.capitals, name.start, end, name.len());
+            }
+            end += name.len();
+            self.parent[kept] = new_dir[self.parent[row] as usize];
+            self.size.small[kept] = self.size.small[row];
+            if self.flags[row] & flag::DIR != 0 {
+                let dir = new_dir[self.size.small[row] as usize];
+                self.size.small[kept] = dir;
+                self.dir_entry[dir as usize] = kept as EntryId;
+            } else if let Some(size) = self.size.large.get(&(row as EntryId)) {
+                large.insert(kept as EntryId, *size);
+            }
+            self.modified[kept] = self.modified[row];
+            self.flags[kept] = self.flags[row];
+            if !self.record.is_empty() {
+                self.record[kept] = self.record[row];
+            }
+            kept += 1;
+        }
+        self.name_start[kept] = end as u32;
+        self.names.truncate(end);
+        if !self.capitals.is_empty() {
+            self.capitals.truncate(end.div_ceil(64));
+            let unused = end.next_multiple_of(64) - end;
+            if unused > 0 {
+                self.capitals[end / 64] &= u64::MAX >> unused;
+            }
+        }
+        self.name_start.truncate(kept + 1);
+        self.parent.truncate(kept);
+        self.size.small.truncate(kept);
+        self.size.large = large;
+        self.modified.truncate(kept);
+        self.flags.truncate(kept);
+        self.record.truncate(kept);
+        self.dir_entry.truncate(dirs);
+        self.dir_security.truncate(dirs);
+        new_dir
     }
 
     fn shrink(&mut self) {
@@ -416,6 +596,29 @@ impl Table {
         self.dir_entry.shrink_to_fit();
         self.dir_security.shrink_to_fit();
     }
+}
+
+/// Moves a run of bits towards the beginning.
+fn move_bits(bits: &mut [u64], from: usize, to: usize, count: usize) {
+    let mut done = 0;
+    while done < count {
+        let step = (count - done).min(64 - (to + done) % 64);
+        let (word, shift) = ((from + done) / 64, (from + done) % 64);
+        let mut value = bits[word] >> shift;
+        if shift + step > 64 {
+            value |= bits[word + 1] << (64 - shift);
+        }
+        write_bits(bits, to + done, step, value);
+        done += step;
+    }
+}
+
+/// Writes up to 64 bits that all belong to the same word.
+pub(crate) fn write_bits(bits: &mut [u64], at: usize, count: usize, value: u64) {
+    debug_assert!(count > 0 && at % 64 + count <= 64);
+    let mask = (u64::MAX >> (64 - count)) << (at % 64);
+    let word = &mut bits[at / 64];
+    *word = *word & !mask | value << (at % 64) & mask;
 }
 
 /// Names a folder while the index is being built: its NTFS record number and sequence number, or
@@ -449,6 +652,16 @@ pub struct Builder {
 /// The index addresses at most 2^32 entries and 4 GB of names per volume.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Full;
+
+/// Folders that are not to be in the index, by the numbers of their keys.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Skip {
+    /// Left out with everything below it.
+    pub folder: Option<u32>,
+    /// Folders in here have been deleted, and only empty folders can be deleted. Whatever seems to
+    /// be inside one of them has been moved out at the last moment, and counts as lost.
+    pub trash: Option<u32>,
+}
 
 impl Builder {
     pub fn new(root: Key) -> Self {
@@ -520,10 +733,9 @@ impl Builder {
         self.table.dir_security[0] = security;
     }
 
-    /// Connects entries to their folders. Folders whose key number is in `skip` are left out
-    /// with everything below them. Entries whose folder does not exist are left out as well;
-    /// their names are returned.
-    pub fn finish(mut self, meta: VolumeMeta, skip: &[u32]) -> (VolumeIndex, Vec<String>) {
+    /// Connects entries to their folders. Entries whose folder does not exist are left out and
+    /// returned.
+    pub fn finish(mut self, meta: VolumeMeta, skip: Skip) -> (VolumeIndex, Vec<Lost>) {
         let lost = self.connect(skip);
         if meta.source == Source::Folders {
             self.table.record = Vec::new();
@@ -536,7 +748,7 @@ impl Builder {
         (index, lost)
     }
 
-    fn connect(&mut self, skip: &[u32]) -> Vec<String> {
+    fn connect(&mut self, skip: Skip) -> Vec<Lost> {
         #[derive(Clone, Copy, PartialEq)]
         enum State {
             Unknown,
@@ -544,6 +756,10 @@ impl Builder {
             Attached,
             Lost,
             Skipped,
+            /// [`Skip::trash`]
+            Trash,
+            /// Directly inside that.
+            Deleted,
         }
         let t = &mut self.table;
         let numbers = t.dir_entry.iter().map(|e| t.record[*e as usize]);
@@ -560,14 +776,16 @@ impl Builder {
 
         // Follow each folder up to one whose state is known, then mark the whole chain.
         let mut state = vec![State::Unknown; t.dir_entry.len()];
-        for dir in skip.iter().filter_map(|number| find(*number)) {
-            state[dir as usize] = State::Skipped;
+        for (number, skipped) in [(skip.folder, State::Skipped), (skip.trash, State::Trash)] {
+            if let Some(dir) = number.and_then(find) {
+                state[dir as usize] = skipped;
+            }
         }
         state[0] = State::Attached;
         let mut chain = Vec::new();
         for start in 0..state.len() {
             let mut dir = start;
-            let outcome = loop {
+            let mut outcome = loop {
                 match state[dir] {
                     State::Unknown => {
                         state[dir] = State::Visiting;
@@ -582,70 +800,46 @@ impl Builder {
                     known => break known,
                 }
             };
-            chain.drain(..).for_each(|dir| state[dir] = outcome);
-        }
-
-        let mut own_dir = vec![NONE; 0];
-        if state.iter().any(|s| *s != State::Attached) || t.parent.contains(&NONE) {
-            own_dir = vec![NONE; t.flags.len()];
-            for (dir, entry) in t.dir_entry.iter().enumerate() {
-                own_dir[*entry as usize] = dir as DirId;
+            while let Some(dir) = chain.pop() {
+                outcome = match outcome {
+                    State::Trash => State::Deleted,
+                    State::Deleted => State::Lost,
+                    other => other,
+                };
+                state[dir] = outcome;
             }
         }
-        if own_dir.is_empty() {
+
+        if state.iter().all(|s| *s == State::Attached) && !t.parent.contains(&NONE) {
             return Vec::new();
         }
 
-        // Close the gaps left by dropped entries, moving rows down in place.
+        t.number_dirs().expect("the builder numbers every folder once");
         let mut lost = Vec::new();
-        let mut sizes = Sizes::default();
-        let mut new_dir = vec![NONE; state.len()];
-        let (mut kept, mut kept_dirs, mut name_end) = (0usize, 0usize, 1usize);
         for entry in 0..t.flags.len() {
             let parent_state = match t.parent[entry] {
                 NONE => State::Lost,
                 dir => state[dir as usize],
             };
-            let own_state = match own_dir[entry] {
-                NONE => State::Attached,
-                dir => state[dir as usize],
-            };
-            let name = t.name_start[entry] as usize..t.name_start[entry + 1] as usize;
-            if parent_state == State::Lost {
-                lost.push(name::display(&t.names[name.start..name.end - 1]).into_owned());
+            let own_state = if t.flags[entry] & flag::DIR != 0 { state[t.size.small[entry] as usize] } else { State::Attached };
+            if matches!(parent_state, State::Lost | State::Deleted) {
+                lost.push(Lost { record: t.record[entry], name: name::display(t.folded_name(entry as EntryId)).into_owned() });
             }
             if parent_state != State::Attached || own_state != State::Attached {
-                continue;
+                t.flags[entry] |= flag::GONE;
             }
-            t.name_start[kept] = name_end as u32;
-            name_end += name.len();
-            t.names.copy_within(name.clone(), name_end - name.len());
-            t.parent[kept] = t.parent[entry];
-            sizes.push(t.size.get(entry));
-            t.modified[kept] = t.modified[entry];
-            t.flags[kept] = t.flags[entry];
-            t.record[kept] = t.record[entry];
-            if own_dir[entry] != NONE {
-                new_dir[own_dir[entry] as usize] = kept_dirs as DirId;
-                t.dir_entry[kept_dirs] = kept as EntryId;
-                t.dir_security[kept_dirs] = t.dir_security[own_dir[entry] as usize];
-                kept_dirs += 1;
-            }
-            kept += 1;
         }
-        t.name_start[kept] = name_end as u32;
-        t.names.truncate(name_end);
-        t.name_start.truncate(kept + 1);
-        t.parent.truncate(kept);
-        t.size = sizes;
-        t.modified.truncate(kept);
-        t.flags.truncate(kept);
-        t.record.truncate(kept);
-        t.dir_entry.truncate(kept_dirs);
-        t.dir_security.truncate(kept_dirs);
-        t.parent.iter_mut().for_each(|dir| *dir = new_dir[*dir as usize]);
+        t.squeeze();
         lost
     }
+}
+
+/// An entry that was left out because its folder does not exist, or no longer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lost {
+    /// NTFS file record number.
+    pub record: u32,
+    pub name: String,
 }
 
 #[cfg(test)]
@@ -653,16 +847,7 @@ pub(crate) mod tests {
     use super::*;
 
     pub fn meta(mount: &str) -> VolumeMeta {
-        VolumeMeta {
-            id: format!("test {mount}"),
-            mount: mount.into(),
-            label: "Test".into(),
-            file_system: "NTFS".into(),
-            source: Source::Mft,
-            scanned_at: 1_700_000_000,
-            journal: None,
-            unreadable: Vec::new(),
-        }
+        VolumeMeta { label: "Test".into(), ..VolumeMeta::new(format!("test {mount}"), mount, "NTFS", Source::Mft, 1_700_000_000) }
     }
 
     pub const ROOT_KEY: Key = Key { number: 5, sequence: 5 };
@@ -681,7 +866,7 @@ pub(crate) mod tests {
     }
 
     pub fn paths(index: &VolumeIndex) -> Vec<String> {
-        let mut all: Vec<String> = (1..index.len()).map(|e| String::from_utf8(index.path(e as EntryId)).unwrap()).collect();
+        let mut all: Vec<String> = index.entries().map(|e| String::from_utf8(index.path(e)).unwrap()).collect();
         all.sort();
         all
     }
@@ -696,7 +881,7 @@ pub(crate) mod tests {
         file(&mut b, year, "tax.xlsx", 5, 98, 0);
         dir(&mut b, 50, docs, "2024", 0);
         dir(&mut b, 40, ROOT_KEY, "Docs", 0);
-        let (index, lost) = b.finish(meta("C:\\"), &[]);
+        let (index, lost) = b.finish(meta("C:\\"), Skip::default());
         assert!(lost.is_empty());
         assert_eq!(paths(&index), ["C:\\Docs", "C:\\Docs\\2024", "C:\\Docs\\2024\\tax.xlsx", "C:\\Docs\\report.pdf"]);
         assert_eq!(index.path(ROOT), b"C:\\");
@@ -711,16 +896,23 @@ pub(crate) mod tests {
         let system = dir(&mut b, 11, ROOT_KEY, "$Extend", 0);
         let below = dir(&mut b, 41, system, "$RmMetadata", 0);
         file(&mut b, below, "$Repair", 1, 1, 0);
+        let trash = dir(&mut b, 24, system, "$Deleted", 0);
+        file(&mut b, trash, "0123", 1, 1, 0);
+        let deleted = dir(&mut b, 43, trash, "4567", 0);
+        let moved = dir(&mut b, 44, deleted, "moved out", 0);
+        file(&mut b, moved, "and what is inside", 1, 1, 0);
         file(&mut b, Key { number: 40, sequence: 9 }, "reused folder.txt", 1, 1, 0);
         file(&mut b, Key { number: 777, sequence: 1 }, "no folder.txt", 1, 1, 0);
         dir(&mut b, 60, Key { number: 61, sequence: 1 }, "loop a", 0);
         dir(&mut b, 61, Key { number: 60, sequence: 1 }, "loop b", 0);
         file(&mut b, Key { number: 61, sequence: 1 }, "in loop.txt", 1, 1, 0);
         file(&mut b, keep, "b.txt", 2, 3, flag::HIDDEN);
-        let (index, mut lost) = b.finish(meta("C:\\"), &[11]);
-        lost.sort();
+        let (index, mut lost) = b.finish(meta("C:\\"), Skip { folder: Some(11), trash: Some(24) });
+        lost.sort_by(|a, b| a.name.cmp(&b.name));
         assert_eq!(paths(&index), ["C:\\keep", "C:\\keep\\a.txt", "C:\\keep\\b.txt"]);
-        assert_eq!(lost, ["in loop.txt", "loop a", "loop b", "no folder.txt", "reused folder.txt"]);
+        let names: Vec<&str> = lost.iter().map(|lost| lost.name.as_str()).collect();
+        assert_eq!(names, ["and what is inside", "in loop.txt", "loop a", "loop b", "moved out", "no folder.txt", "reused folder.txt"]);
+        assert_eq!((lost[2].record, lost[3].record, lost[4].record), (60, 61, 44));
         let b = (1..index.len() as u32).find(|e| index.name(*e) == b"b.txt").unwrap();
         assert_eq!((index.size(b), index.modified(b), index.flags(b)), (2, 3, flag::HIDDEN));
     }
@@ -735,7 +927,7 @@ pub(crate) mod tests {
         file(&mut b, custom_icon, "plan.txt", 1, 1, 0);
         file(&mut b, ROOT_KEY, "pagefile.sys", 1, 1, flag::SYSTEM);
         b.table.flags[0] |= flag::HIDDEN | flag::SYSTEM;
-        let (index, _) = b.finish(meta("C:\\"), &[]);
+        let (index, _) = b.finish(meta("C:\\"), Skip::default());
         let hidden: Vec<String> =
             (1..index.len() as u32).filter(|e| index.is_hidden(*e)).map(|e| String::from_utf8(index.name(e)).unwrap()).collect();
         assert_eq!(hidden, ["AppData", "Local", "cache.bin", "pagefile.sys"]);
@@ -747,7 +939,7 @@ pub(crate) mod tests {
         let children = index.children();
         let mut seen = vec![false; index.len()];
         for folder in (0..index.len() as u32).filter(|e| index.is_dir(*e)) {
-            for child in children.of(folder) {
+            for child in children.of(index.dir_of(folder).unwrap()) {
                 assert_eq!(index.parent(*child), folder);
                 assert!(!std::mem::replace(&mut seen[*child as usize], true));
             }
@@ -792,7 +984,7 @@ pub(crate) mod tests {
             security: 0,
         })
         .unwrap();
-        let (index, _) = b.finish(meta("C:\\"), &[]);
+        let (index, _) = b.finish(meta("C:\\"), Skip::default());
         assert_eq!(index.name(1), b"a?b");
     }
 }

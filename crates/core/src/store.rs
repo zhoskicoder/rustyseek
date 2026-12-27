@@ -14,7 +14,7 @@ use crate::index::{Journal, Sizes, Source, Table, Unreadable, VolumeIndex, Volum
 
 const MAGIC: &[u8; 8] = b"RUSTSEEK";
 /// Increase whenever the layout changes; older files are then rebuilt instead of misread.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const MAX_HEADER: usize = 256 << 20;
 const COLUMNS: usize = 10;
 
@@ -48,8 +48,11 @@ impl From<io::Error> for LoadError {
     }
 }
 
-/// Writes the index next to `path` and then moves it into place, so that an interruption never
-/// leaves half a file behind. Returns the size in bytes.
+/// Writes the index next to `path` and then moves it into place, so that the old file stays if the
+/// program is interrupted. Returns the size in bytes.
+///
+/// This does not wait until the disk has everything, which can take many seconds while it is busy.
+/// Should the power fail before that, the checksums tell, and the drive has to be scanned again.
 pub fn save(index: &VolumeIndex, path: &Path) -> io::Result<u64> {
     let temporary = path.with_extension("tmp");
     let write = || -> io::Result<u64> {
@@ -86,7 +89,6 @@ pub fn save(index: &VolumeIndex, path: &Path) -> io::Result<u64> {
         for column in &columns {
             file.write_all(column)?;
         }
-        file.sync_all()?;
         Ok(20 + header.len() as u64 + columns.iter().map(|c| c.len() as u64).sum::<u64>())
     };
     let written = write().and_then(|bytes| fs::rename(&temporary, path).map(|()| bytes));
@@ -172,6 +174,7 @@ fn write_meta(out: &mut Vec<u8>, meta: &VolumeMeta) {
         Source::Folders => 1,
     });
     out.extend(meta.scanned_at.to_le_bytes());
+    out.extend(meta.current_at.to_le_bytes());
     out.push(meta.journal.is_some() as u8);
     let journal = meta.journal.unwrap_or(Journal { id: 0, next_usn: 0 });
     out.extend(journal.id.to_le_bytes());
@@ -180,6 +183,7 @@ fn write_meta(out: &mut Vec<u8>, meta: &VolumeMeta) {
     for item in &meta.unreadable {
         text(out, &item.path);
         text(out, &item.reason);
+        out.extend(item.record.unwrap_or(u32::MAX).to_le_bytes());
     }
 }
 
@@ -194,6 +198,7 @@ fn read_meta(fields: &mut Fields) -> Result<VolumeMeta, LoadError> {
             _ => Source::Folders,
         },
         scanned_at: fields.u64()? as i64,
+        current_at: fields.u64()? as i64,
         journal: {
             let present = fields.take(1)?[0] != 0;
             let journal = Journal { id: fields.u64()?, next_usn: fields.u64()? as i64 };
@@ -203,7 +208,8 @@ fn read_meta(fields: &mut Fields) -> Result<VolumeMeta, LoadError> {
             let count = fields.u32()?;
             let mut all = Vec::new();
             for _ in 0..count {
-                all.push(Unreadable { path: fields.text()?, reason: fields.text()? });
+                let (path, reason, record) = (fields.text()?, fields.text()?, fields.u32()?);
+                all.push(Unreadable { path, reason, record: (record != u32::MAX).then_some(record) });
             }
             all
         },
@@ -259,7 +265,10 @@ mod tests {
         let mut index = synth::volume(5_000, 42);
         index.meta.label = "Диск".into();
         index.meta.journal = Some(Journal { id: 77, next_usn: 123_456 });
-        index.meta.unreadable = vec![Unreadable { path: r"S:\x".into(), reason: "access denied".into() }];
+        index.meta.unreadable = vec![
+            Unreadable { path: r"S:\x".into(), reason: "access denied".into(), record: None },
+            Unreadable { path: r"S:\ file record 7".into(), reason: "damaged".into(), record: Some(7) },
+        ];
         index
     }
 

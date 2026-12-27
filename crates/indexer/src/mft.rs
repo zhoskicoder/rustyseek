@@ -4,7 +4,7 @@
 //! names, sizes and dates. Finished chunks are appended to the index in table order, so the
 //! result does not depend on timing and little memory is needed beyond the index itself.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::ops::Range;
 use std::sync::Mutex;
@@ -12,20 +12,24 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use rustyseek_core::index::{Full, Key};
 use rustyseek_core::time::filetime_to_unix;
-use rustyseek_core::{Builder, EntryId, NewEntry, Unreadable, VolumeIndex, VolumeMeta, flag, name};
+use rustyseek_core::{Builder, EntryId, NewEntry, Skip, Unreadable, VolumeIndex, VolumeMeta, flag, name};
 use rustyseek_ntfs::mft::Mft;
 use rustyseek_ntfs::record::{
     ATTRIBUTE_LIST, DATA, DOS_NAMESPACE, FILE_NAME, FileName, Record, Reference, STANDARD_INFORMATION, StandardInformation,
+    parse_attribute_list,
 };
 use rustyseek_ntfs::{Error, ReadAt};
 
 use crate::Progress;
 use crate::buffer::AlignedBuffer;
+use crate::folders::flags_of;
 
-const ROOT_RECORD: u32 = 5;
+pub(crate) const ROOT_RECORD: u32 = 5;
 /// `$Extend` holds internal files such as the change journal. Neither it nor anything inside is
 /// visible in Windows.
-const EXTEND_RECORD: u32 = 11;
+pub(crate) const EXTEND_RECORD: u32 = 11;
+/// The folder in `$Extend` where NTFS keeps what is deleted while in use.
+pub(crate) const DELETED: &[u8] = b"$Deleted";
 /// Records below this describe the file system itself.
 const FIRST_FILE_RECORD: u32 = 16;
 
@@ -67,6 +71,9 @@ pub fn scan<R: ReadAt>(
         let volume = open()?;
         let mut buffer = AlignedBuffer::new(settings.chunk);
         loop {
+            if progress.is_stopped() {
+                return Err(Error::Io(io::ErrorKind::Interrupted.into()));
+            }
             let number = next.fetch_add(1, Relaxed);
             let from = number as u64 * settings.chunk as u64;
             if from >= mft.size {
@@ -86,6 +93,106 @@ pub fn scan<R: ReadAt>(
     collector.into_inner().unwrap_or_else(|e| e.into_inner()).finish(meta).map_err(|Full| Error::Unsupported("too many files"))
 }
 
+/// Where the current state of single files comes from: Windows, or a made-up volume in tests.
+pub trait Records {
+    /// One file record as it is now. `None` if the number is not in use.
+    fn record(&mut self, number: u32) -> Result<Option<Vec<u8>>, Error>;
+
+    /// Part of the volume, in clusters.
+    fn clusters(&mut self, start: u64, count: u64) -> Result<Vec<u8>, Error>;
+
+    /// When an entry was last added to a folder or removed from it, as a Windows file time, even
+    /// if that is not in the folder's record yet. `None` if the folder is gone or not accessible.
+    fn folder_date(&mut self, folder: Reference) -> Result<Option<u64>, Error>;
+}
+
+/// What a file or folder is like now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct State {
+    pub key: Key,
+    pub facts: rustyseek_core::Facts,
+    /// The folder and name of each hard link, without short 8.3 names.
+    pub names: Vec<(Key, Vec<u8>)>,
+}
+
+impl State {
+    pub fn is_dir(&self) -> bool {
+        self.facts.flags & flag::DIR != 0
+    }
+}
+
+/// Reads the state of one file, which can be spread over several records. `None` if there is no
+/// file with this number.
+pub fn look_up(records: &mut impl Records, number: u32) -> Result<Option<State>, Error> {
+    const CHANGING: Error = Error::Damaged("the file kept changing while it was read");
+    /// Attribute lists are at most 256 KB.
+    const MAX_LIST: u64 = 256 << 10;
+    // If the parts do not fit together, the file has just been changed.
+    for _ in 0..4 {
+        let Some(mut raw) = records.record(number)? else { return Ok(None) };
+        let Some(record) = Record::open_live(&mut raw)? else { return Ok(None) };
+        if record.base.is_some() {
+            return Ok(None);
+        }
+        let mut chunk = Chunk::default();
+        let facts = chunk.add_record(number, &record)?;
+        let mut state = State { key: facts.key, facts: facts.into(), names: Vec::new() };
+        let mut names = |rows: &[Row], bytes: &[u8]| {
+            state.names.extend(rows.iter().map(|row| (row.parent, bytes[row.name.clone()].to_vec())));
+        };
+        names(&chunk.rows, &chunk.names);
+        if chunk.split.is_empty() {
+            return Ok(Some(state));
+        }
+        let list = record.attributes().find_map(|a| a.ok().filter(|a| a.kind == ATTRIBUTE_LIST)).ok_or(CHANGING)?;
+        let list = match list.extents() {
+            None => list.value().ok_or(CHANGING)?.to_vec(),
+            Some(extents) if extents.size <= MAX_LIST => {
+                let mut contents = Vec::new();
+                for run in extents.runs()? {
+                    let start = run.start.filter(|_| run.clusters <= MAX_LIST / 512).ok_or(CHANGING)?;
+                    contents.extend(records.clusters(start, run.clusters)?);
+                }
+                contents.truncate(extents.size as usize);
+                contents
+            }
+            Some(_) => return Err(Error::Damaged("the attribute list is too long")),
+        };
+        // The numbers of the records that hold further names or the size.
+        let others: BTreeSet<u32> = parse_attribute_list(&list)?
+            .into_iter()
+            .filter(|part| part.kind == FILE_NAME || part.kind == DATA && !part.named && part.first_cluster == 0)
+            .map(|part| key(part.record).number)
+            .filter(|other| *other != number)
+            .collect();
+        let mut complete = true;
+        for other in others {
+            let Some(mut raw) = records.record(other)? else {
+                complete = false;
+                break;
+            };
+            let part = Record::open_live(&mut raw)?.filter(|r| r.base.map(key) == Some(state.key));
+            let Some(part) = part else {
+                complete = false;
+                break;
+            };
+            chunk.add_record(other, &part)?;
+        }
+        if complete {
+            for part in chunk.continuations {
+                state.names.extend(part.names);
+                if let Some(size) = part.size
+                    && state.facts.flags & flag::DIR == 0
+                {
+                    state.facts.size = size;
+                }
+            }
+            return Ok(Some(state));
+        }
+    }
+    Err(CHANGING)
+}
+
 /// Facts shared by all names of a file.
 #[derive(Clone, Copy)]
 struct Facts {
@@ -94,6 +201,13 @@ struct Facts {
     modified: u32,
     flags: u8,
     security: u32,
+}
+
+impl From<Facts> for rustyseek_core::Facts {
+    fn from(facts: Facts) -> Self {
+        let Facts { size, modified, flags, security, .. } = facts;
+        Self { size, modified, flags, security }
+    }
 }
 
 struct Row {
@@ -162,7 +276,13 @@ fn read_chunk(mft: &Mft, volume: &impl ReadAt, from: u64, bytes: &mut [u8]) -> C
 impl Chunk {
     /// Extracts what the index needs from one raw record. On failure, nothing is added.
     fn add(&mut self, number: u32, raw: &mut [u8]) -> Result<(), Error> {
-        let Some(record) = Record::open(raw)? else { return Ok(()) };
+        if let Some(record) = Record::open(raw)? {
+            self.add_record(number, &record)?;
+        }
+        Ok(())
+    }
+
+    fn add_record(&mut self, number: u32, record: &Record) -> Result<Facts, Error> {
         let (first_row, first_byte) = (self.rows.len(), self.names.len());
         let mut facts = Facts {
             key: Key { number, sequence: record.sequence },
@@ -181,7 +301,7 @@ impl Chunk {
                     STANDARD_INFORMATION => {
                         let info = StandardInformation::parse(value()?)?;
                         facts.modified = filetime_to_unix(info.modified);
-                        facts.flags |= flags(info.attributes);
+                        facts.flags |= flags_of(info.attributes) & !flag::DIR;
                         facts.security = info.security_id;
                     }
                     ATTRIBUTE_LIST => is_split = true,
@@ -216,7 +336,7 @@ impl Chunk {
             if size.is_some() || !names.is_empty() {
                 self.continuations.push(Continuation { base: key(base), size, names });
             }
-            return Ok(());
+            return Ok(facts);
         }
         facts.size = if record.is_dir { 0 } else { size.unwrap_or(0) };
         new_rows.iter_mut().for_each(|row| row.facts = facts);
@@ -229,24 +349,14 @@ impl Chunk {
         } else if is_split {
             self.split.push(Split { facts, rows: first_row..self.rows.len() });
         }
-        Ok(())
+        Ok(facts)
     }
 }
 
 /// Record numbers above 32 bits are rejected when the table is located, so a larger number here
 /// comes from damaged data and must not match any folder.
-fn key(reference: Reference) -> Key {
+pub(crate) fn key(reference: Reference) -> Key {
     Key { number: u32::try_from(reference.number).unwrap_or(u32::MAX), sequence: reference.sequence }
-}
-
-fn flags(attributes: u32) -> u8 {
-    let mut flags = 0;
-    for (bit, value) in [(0x2, flag::HIDDEN), (0x4, flag::SYSTEM), (0x400, flag::REPARSE)] {
-        if attributes & bit != 0 {
-            flags |= value;
-        }
-    }
-    flags
 }
 
 /// Appends chunks to the index in table order, whatever order they arrive in.
@@ -257,6 +367,8 @@ struct Collector {
     split: HashMap<u32, (Facts, Vec<EntryId>)>,
     continuations: Vec<Continuation>,
     unreadable: Vec<(u32, String)>,
+    /// The number of [`DELETED`].
+    trash: Option<u32>,
 }
 
 impl Default for Collector {
@@ -268,6 +380,7 @@ impl Default for Collector {
             split: HashMap::new(),
             continuations: Vec::new(),
             unreadable: Vec::new(),
+            trash: None,
         }
     }
 }
@@ -279,7 +392,11 @@ impl Collector {
             self.next += 1;
             let first = self.builder.len() as EntryId;
             for row in &chunk.rows {
-                push(&mut self.builder, &row.facts, row.parent, &chunk.names[row.name.clone()])?;
+                let name = &chunk.names[row.name.clone()];
+                push(&mut self.builder, &row.facts, row.parent, name)?;
+                if row.parent.number == EXTEND_RECORD && name == DELETED {
+                    self.trash = Some(row.facts.key.number);
+                }
             }
             for split in chunk.split {
                 let entries = split.rows.map(|row| first + row as EntryId).collect();
@@ -316,13 +433,11 @@ impl Collector {
             }
         }
         let mount = meta.mount.clone();
-        let (mut index, lost) = self.builder.finish(meta, &[EXTEND_RECORD]);
-        index.meta.unreadable.extend(
-            self.unreadable.into_iter().map(|(number, reason)| Unreadable { path: format!("{mount} file record {number}"), reason }),
-        );
-        index.meta.unreadable.extend(
-            lost.into_iter().map(|name| Unreadable { path: format!("{mount}...\\{name}"), reason: "its folder no longer exists".into() }),
-        );
+        let (mut index, lost) = self.builder.finish(meta, Skip { folder: Some(EXTEND_RECORD), trash: self.trash });
+        let damaged = self.unreadable.into_iter().map(|(number, reason)| (format!("{mount} file record {number}"), reason, number));
+        let lost = lost.into_iter().map(|lost| (format!("{mount}...\\{}", lost.name), "its folder no longer exists".into(), lost.record));
+        let all = damaged.chain(lost).map(|(path, reason, record)| Unreadable { path, reason, record: Some(record) });
+        index.meta.unreadable.extend(all);
         Ok(index)
     }
 }
@@ -395,16 +510,7 @@ mod tests {
     }
 
     fn meta() -> VolumeMeta {
-        VolumeMeta {
-            id: "test".into(),
-            mount: "X:\\".into(),
-            label: String::new(),
-            file_system: "NTFS".into(),
-            source: Source::Mft,
-            scanned_at: 0,
-            journal: None,
-            unreadable: Vec::new(),
-        }
+        VolumeMeta::new("test", "X:\\", "NTFS", Source::Mft, 0)
     }
 
     const SETTINGS: Settings = Settings { workers: 4, chunk: 64 << 10 };
@@ -552,6 +658,87 @@ mod tests {
         assert_eq!((index.modified(two), index.flags(two)), (WHEN, flag::HIDDEN));
     }
 
+    /// Records that change: each read returns the next version, and the last one again and again.
+    #[derive(Default)]
+    struct Changing {
+        records: HashMap<u32, Vec<Vec<u8>>>,
+        clusters: HashMap<u64, Vec<u8>>,
+    }
+
+    impl Records for Changing {
+        fn record(&mut self, number: u32) -> Result<Option<Vec<u8>>, Error> {
+            let Some(versions) = self.records.get_mut(&number) else { return Ok(None) };
+            Ok(Some(if versions.len() > 1 { versions.remove(0) } else { versions[0].clone() }))
+        }
+
+        fn clusters(&mut self, start: u64, count: u64) -> Result<Vec<u8>, Error> {
+            assert_eq!(count, 1);
+            Ok(self.clusters[&start].clone())
+        }
+
+        fn folder_date(&mut self, _: Reference) -> Result<Option<u64>, Error> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn a_file_is_only_put_together_from_parts_that_belong_together() {
+        let me = Reference { number: 40, sequence: 3 };
+        let (folder, other_folder) = (Reference { number: 30, sequence: 1 }, Reference { number: 31, sequence: 2 });
+        let list = [list_entry(FILE_NAME, 0, 40, 3), list_entry(FILE_NAME, 0, 41, 1), list_entry(DATA, 0, 42, 7)].concat();
+        let base = |list: &dyn Fn(&mut RecordWriter)| {
+            let mut r = RecordWriter::new(1024, 40, 3, true, false, None);
+            r.resident(STANDARD_INFORMATION, None, &standard_information(WHEN_FILETIME, 0x20, 300));
+            list(&mut r);
+            r.resident(FILE_NAME, None, &file_name(folder, "first", 1));
+            r.finish()
+        };
+        let resident = base(&|r| r.resident(ATTRIBUTE_LIST, None, &list));
+        let second_name = |base: Reference| {
+            let mut r = RecordWriter::new(1024, 41, 1, true, false, Some(base));
+            r.resident(FILE_NAME, None, &file_name(other_folder, "second", 1));
+            r.finish()
+        };
+        let size = {
+            let mut r = RecordWriter::new(1024, 42, 7, true, false, Some(me));
+            r.non_resident(DATA, 0, 9_999, &[Run { start: Some(5), clusters: 3 }]);
+            r.finish()
+        };
+        let earlier = second_name(Reference { sequence: 2, ..me });
+        let table = |base: &Vec<u8>, second: &[&Vec<u8>]| Changing {
+            records: [(40, vec![base.clone()]), (41, second.iter().map(|r| (*r).clone()).collect()), (42, vec![size.clone()])].into(),
+            clusters: [(77, [list.clone(), vec![0; 4096 - list.len()]].concat())].into(),
+        };
+        let complete = |state: Option<State>| {
+            let state = state.expect("the file exists");
+            assert_eq!((state.key, state.facts.size, state.is_dir()), (key(me), 9_999, false));
+            assert_eq!(state.names, [(key(folder), b"first".to_vec()), (key(other_folder), b"second".to_vec())]);
+        };
+
+        let mut records = table(&resident, &[&second_name(me)]);
+        complete(look_up(&mut records, 40).unwrap());
+        // What only holds parts of a file is not a file.
+        assert!(look_up(&mut records, 41).unwrap().is_none());
+        assert!(look_up(&mut records, 43).unwrap().is_none());
+        // The list of parts can be elsewhere on the disk.
+        let elsewhere = base(&|r| r.non_resident(ATTRIBUTE_LIST, 0, list.len() as u64, &[Run { start: Some(77), clusters: 1 }]));
+        complete(look_up(&mut table(&elsewhere, &[&second_name(me)]), 40).unwrap());
+        // The part of an earlier file with the same number: the right one is there a moment later,
+        complete(look_up(&mut table(&resident, &[&earlier, &earlier, &second_name(me)]), 40).unwrap());
+        // or never.
+        assert!(matches!(look_up(&mut table(&resident, &[&earlier]), 40), Err(Error::Damaged(_))));
+        // A part that is not there at all.
+        let mut incomplete = table(&resident, &[&second_name(me)]);
+        incomplete.records.remove(&42);
+        assert!(matches!(look_up(&mut incomplete, 40), Err(Error::Damaged(_))));
+        // An impossible length must not lead to reading half the disk.
+        let absurd = base(&|r| r.non_resident(ATTRIBUTE_LIST, 0, list.len() as u64, &[Run { start: Some(77), clusters: 1 << 30 }]));
+        assert!(matches!(look_up(&mut table(&absurd, &[&second_name(me)]), 40), Err(Error::Damaged(_))));
+        // A deleted file keeps its record.
+        let deleted = RecordWriter::new(1024, 40, 3, false, false, None).finish();
+        assert!(look_up(&mut table(&deleted, &[&second_name(me)]), 40).unwrap().is_none());
+    }
+
     #[test]
     fn internal_files_are_left_out_and_lost_ones_reported() {
         let mut disk = Disk::new(Layout::default());
@@ -563,10 +750,8 @@ mod tests {
         disk.file(Reference { number: 3000, sequence: 1 }, "orphan.txt", 1);
         let index = index(&disk.image());
         expect(&index, &[("X:\\$not internal.txt", 1)]);
-        assert_eq!(
-            index.meta.unreadable,
-            [Unreadable { path: "X:\\...\\orphan.txt".into(), reason: "its folder no longer exists".into() }]
-        );
+        let expected = Unreadable { path: "X:\\...\\orphan.txt".into(), reason: "its folder no longer exists".into(), record: Some(28) };
+        assert_eq!(index.meta.unreadable, [expected]);
     }
 
     #[test]

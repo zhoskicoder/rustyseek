@@ -4,16 +4,19 @@
 mod args;
 mod bench;
 mod data;
+mod live;
 mod show;
 mod verify;
+mod watch;
 
+use std::borrow::Borrow;
 use std::io::{BufRead, IsTerminal, Write};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use rustyseek_core::{Catalog, Options, Query, Sort, Source, VolumeIndex};
-use rustyseek_indexer::{Progress, index_volume, unix_now};
+use rustyseek_indexer::{Progress, file_for, index_volume, unix_now};
 use rustyseek_win::{Kind, Volume, WindowsZone};
 
 use args::Args;
@@ -35,6 +38,9 @@ RustySeek 0.1 - finds files by name on every disk
       --no-hidden                 leave out hidden and system files
       --exact                     no typo-tolerant matches
   rsk shell                     Load the index once, then search as often as you like
+  rsk watch [C: D: ...]         Keep the index up to date while the drives change, and search it
+      --log                       show every change
+      --network, --folders        as for 'index'
   rsk unreadable [C: ...]       List folders and records that could not be read
   rsk stats                     Index and memory size
   rsk verify [C: ...]           Compare the index with the actual folders
@@ -56,6 +62,7 @@ fn main() -> ExitCode {
         "search" => search(args, &mut out, Sort::Relevance),
         "list" => search(args, &mut out, Sort::Name),
         "shell" => shell(args, &mut out),
+        "watch" => watch::run(args, &mut out),
         "unreadable" => unreadable(args, &mut out),
         "stats" => stats(args, &mut out),
         "verify" => verify::run(args, &mut out),
@@ -119,11 +126,18 @@ fn list_volumes() -> Result<Vec<Volume>, String> {
 
 /// Why a volume is not indexed unless asked for.
 fn skip_reason(volume: &Volume, network: bool) -> Option<String> {
-    match (&volume.details, volume.kind) {
-        (Err(reason), _) => Some(reason.clone()),
-        _ if volume.mounts.is_empty() => Some("no drive letter, so its files cannot be opened".into()),
-        (_, Kind::Network) if !network => Some("network drive; add --network to include it".into()),
-        (_, Kind::Optical) => Some("optical disc".into()),
+    match &volume.details {
+        Err(reason) => Some(reason.clone()),
+        Ok(_) => kind_to_skip(&volume.mounts, volume.kind, network).map(String::from),
+    }
+}
+
+/// The part of [`skip_reason`] that is known without asking the drive.
+fn kind_to_skip(mounts: &[String], kind: Kind, network: bool) -> Option<&'static str> {
+    match kind {
+        _ if mounts.is_empty() => Some("no drive letter, so its files cannot be opened"),
+        Kind::Network if !network => Some("network drive; add --network to include it"),
+        Kind::Optical => Some("optical disc"),
         _ => None,
     }
 }
@@ -186,8 +200,7 @@ fn index_and_save(volume: &Volume, folders_only: bool, progress: &Progress, fold
     let outcome = index_volume(volume, folders_only, progress)?;
     let started = Instant::now();
     let index = &outcome.index;
-    let size =
-        rustyseek_core::store::save(index, &data::file_for(folder, &index.meta.id)).map_err(|e| format!("cannot save the index: {e}"))?;
+    let size = rustyseek_core::store::save(index, &file_for(folder, &index.meta.id)).map_err(|e| format!("cannot save the index: {e}"))?;
     let folders = index.dir_count() - 1;
     let files = index.len() - 1 - folders;
     let mut text = format!(
@@ -275,7 +288,7 @@ fn search(mut args: Args, out: &mut Out, sort: Sort) -> Result<(), String> {
     Ok(())
 }
 
-fn show_results(catalog: &Catalog, text: &str, options: &Options, out: &mut Out) {
+fn show_results<V: Borrow<VolumeIndex>>(catalog: &Catalog<V>, text: &str, options: &Options, out: &mut Out) {
     let started = Instant::now();
     let query = Query::parse(text, unix_now(), &WindowsZone);
     let results = catalog.search(&query, options);
@@ -348,12 +361,13 @@ fn stats(args: Args, out: &mut Out) -> Result<(), String> {
         heap += v.heap_bytes();
         let zone = &WindowsZone;
         out.line(&format!(
-            "{}  {} files and {} folders, indexed {} {}; names average {:.1} bytes, {} in memory",
+            "{}  {} files and {} folders, indexed {} {}, up to date as of {}; names average {:.1} bytes, {} in memory",
             v.meta.mount,
             count((v.len() - 1 - folders) as u64),
             count(folders as u64),
             show::date(v.meta.scanned_at, zone),
             method(v),
+            show::date(v.meta.current_at, zone),
             v.name_bytes() as f64 / v.len() as f64 - 1.0,
             bytes(v.heap_bytes() as u64),
         ));
