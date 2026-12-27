@@ -1,0 +1,14 @@
+report
+readme
+photo
+config
+setup
+license
+test
+image
+document
+screenshot
+notes
+main
+фото
+отчёт

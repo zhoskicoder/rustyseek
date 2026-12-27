@@ -1,0 +1,668 @@
+//! Indexing an NTFS volume from its master file table.
+//!
+//! Several workers read consecutive chunks of the table, each with its own handle, and extract
+//! names, sizes and dates. Finished chunks are appended to the index in table order, so the
+//! result does not depend on timing and little memory is needed beyond the index itself.
+
+use std::collections::{BTreeMap, HashMap};
+use std::io;
+use std::ops::Range;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+use rustyseek_core::index::{Full, Key};
+use rustyseek_core::time::filetime_to_unix;
+use rustyseek_core::{Builder, EntryId, NewEntry, Unreadable, VolumeIndex, VolumeMeta, flag, name};
+use rustyseek_ntfs::mft::Mft;
+use rustyseek_ntfs::record::{
+    ATTRIBUTE_LIST, DATA, DOS_NAMESPACE, FILE_NAME, FileName, Record, Reference, STANDARD_INFORMATION, StandardInformation,
+};
+use rustyseek_ntfs::{Error, ReadAt};
+
+use crate::Progress;
+use crate::buffer::AlignedBuffer;
+
+const ROOT_RECORD: u32 = 5;
+/// `$Extend` holds internal files such as the change journal. Neither it nor anything inside is
+/// visible in Windows.
+const EXTEND_RECORD: u32 = 11;
+/// Records below this describe the file system itself.
+const FIRST_FILE_RECORD: u32 = 16;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Settings {
+    /// Chunks in flight at the same time.
+    pub workers: usize,
+    /// Bytes per chunk; a multiple of the largest record size.
+    pub chunk: usize,
+}
+
+impl Settings {
+    /// Solid-state drives are fastest with several requests in flight. A hard disk needs just
+    /// enough to have the next request ready when one finishes.
+    pub fn for_drive(seeks: Option<bool>) -> Self {
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        match seeks {
+            Some(false) => Self { workers: cores.clamp(2, 8), chunk: 1 << 20 },
+            _ => Self { workers: 2, chunk: 4 << 20 },
+        }
+    }
+}
+
+/// Reads the whole table. `open` is called once per worker.
+pub fn scan<R: ReadAt>(
+    open: impl Fn() -> io::Result<R> + Sync,
+    meta: VolumeMeta,
+    settings: Settings,
+    progress: &Progress,
+) -> Result<VolumeIndex, Error> {
+    let mft = Mft::locate(&open()?)?;
+    progress.total.store(mft.size, Relaxed);
+    let mut builder = Builder::new(Key { number: ROOT_RECORD, sequence: ROOT_RECORD as u16 });
+    builder.reserve(mft.record_count() as usize);
+    let collector = Mutex::new(Collector { builder, ..Collector::default() });
+    let next = AtomicUsize::new(0);
+
+    let work = || -> Result<(), Error> {
+        let volume = open()?;
+        let mut buffer = AlignedBuffer::new(settings.chunk);
+        loop {
+            let number = next.fetch_add(1, Relaxed);
+            let from = number as u64 * settings.chunk as u64;
+            if from >= mft.size {
+                return Ok(());
+            }
+            let bytes = buffer.bytes((mft.size - from).min(settings.chunk as u64) as usize);
+            let chunk = read_chunk(&mft, &volume, from, bytes);
+            progress.done.fetch_add(bytes.len() as u64, Relaxed);
+            progress.entries.fetch_add(chunk.rows.len() as u64, Relaxed);
+            collector.lock().unwrap_or_else(|e| e.into_inner()).add(number, chunk).map_err(|Full| Error::Unsupported("too many files"))?;
+        }
+    };
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..settings.workers.max(1)).map(|_| scope.spawn(work)).collect();
+        workers.into_iter().try_for_each(|w| w.join().unwrap_or(Err(Error::Damaged("the scan stopped unexpectedly"))))
+    })?;
+    collector.into_inner().unwrap_or_else(|e| e.into_inner()).finish(meta).map_err(|Full| Error::Unsupported("too many files"))
+}
+
+/// Facts shared by all names of a file.
+#[derive(Clone, Copy)]
+struct Facts {
+    key: Key,
+    size: u64,
+    modified: u32,
+    flags: u8,
+    security: u32,
+}
+
+struct Row {
+    facts: Facts,
+    parent: Key,
+    /// Position in [`Chunk::names`].
+    name: Range<usize>,
+}
+
+/// A record that ran out of space for its attributes. The rest is in other records.
+struct Split {
+    facts: Facts,
+    rows: Range<usize>,
+}
+
+/// What another record adds to a split one.
+struct Continuation {
+    base: Key,
+    size: Option<u64>,
+    names: Vec<(Key, Vec<u8>)>,
+}
+
+#[derive(Default)]
+struct Chunk {
+    names: Vec<u8>,
+    rows: Vec<Row>,
+    split: Vec<Split>,
+    continuations: Vec<Continuation>,
+    root: Option<Facts>,
+    unreadable: Vec<(u32, String)>,
+}
+
+fn read_chunk(mft: &Mft, volume: &impl ReadAt, from: u64, bytes: &mut [u8]) -> Chunk {
+    /// Beyond this many bad records in one chunk the disk is damaged rather than busy.
+    const RETRIES: usize = 64;
+    let size = mft.boot.record_size;
+    let first = (from / size as u64) as u32;
+    let mut chunk = Chunk::default();
+    let mut failed: Vec<u32> = Vec::new();
+    if mft.read(volume, from, bytes).is_ok() {
+        for (number, raw) in (first..).zip(bytes.chunks_exact_mut(size)) {
+            if chunk.add(number, raw).is_err() {
+                failed.push(number);
+            }
+        }
+    } else {
+        // Read record by record to get around the unreadable part.
+        failed.extend(first..first + (bytes.len() / size) as u32);
+    }
+    let whole_chunk_failed = failed.len() == bytes.len() / size;
+    for (tried, number) in failed.into_iter().enumerate() {
+        // A record that was being written during the first read is complete the second time.
+        let again = || -> Result<Vec<u8>, Error> {
+            let mut raw = vec![0; size];
+            mft.read(volume, u64::from(number) * size as u64, &mut raw)?;
+            Ok(raw)
+        };
+        let result = if tried < RETRIES || whole_chunk_failed { again() } else { Err(Error::Damaged("unreadable file record")) };
+        if let Err(error) = result.and_then(|mut raw| chunk.add(number, &mut raw)) {
+            chunk.unreadable.push((number, error.to_string()));
+        }
+    }
+    chunk
+}
+
+impl Chunk {
+    /// Extracts what the index needs from one raw record. On failure, nothing is added.
+    fn add(&mut self, number: u32, raw: &mut [u8]) -> Result<(), Error> {
+        let Some(record) = Record::open(raw)? else { return Ok(()) };
+        let (first_row, first_byte) = (self.rows.len(), self.names.len());
+        let mut facts = Facts {
+            key: Key { number, sequence: record.sequence },
+            size: 0,
+            modified: 0,
+            flags: if record.is_dir { flag::DIR } else { 0 },
+            security: 0,
+        };
+        let mut size = None;
+        let mut is_split = false;
+        let mut read = || -> Result<(), Error> {
+            for attribute in record.attributes() {
+                let attribute = attribute?;
+                let value = || attribute.value().ok_or(Error::Damaged("unreadable attribute"));
+                match attribute.kind {
+                    STANDARD_INFORMATION => {
+                        let info = StandardInformation::parse(value()?)?;
+                        facts.modified = filetime_to_unix(info.modified);
+                        facts.flags |= flags(info.attributes);
+                        facts.security = info.security_id;
+                    }
+                    ATTRIBUTE_LIST => is_split = true,
+                    FILE_NAME => {
+                        let file_name = FileName::parse(value()?)?;
+                        if file_name.namespace != DOS_NAMESPACE {
+                            let start = self.names.len();
+                            name::push_utf16le(&mut self.names, file_name.name);
+                            self.rows.push(Row { facts, parent: key(file_name.parent), name: start..self.names.len() });
+                        }
+                    }
+                    DATA if !attribute.is_named() => {
+                        size = attribute.size();
+                        // The unnamed stream comes first; nothing after it matters.
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        };
+        if let Err(error) = read() {
+            self.rows.truncate(first_row);
+            self.names.truncate(first_byte);
+            return Err(error);
+        }
+        let new_rows = &mut self.rows[first_row..];
+        if let Some(base) = record.base {
+            let names: Vec<_> = new_rows.iter().map(|row| (row.parent, self.names[row.name.clone()].to_vec())).collect();
+            self.rows.truncate(first_row);
+            self.names.truncate(first_byte);
+            if size.is_some() || !names.is_empty() {
+                self.continuations.push(Continuation { base: key(base), size, names });
+            }
+            return Ok(());
+        }
+        facts.size = if record.is_dir { 0 } else { size.unwrap_or(0) };
+        new_rows.iter_mut().for_each(|row| row.facts = facts);
+        if number == ROOT_RECORD {
+            self.root = Some(facts);
+        }
+        if number < FIRST_FILE_RECORD && number != EXTEND_RECORD {
+            self.rows.truncate(first_row);
+            self.names.truncate(first_byte);
+        } else if is_split {
+            self.split.push(Split { facts, rows: first_row..self.rows.len() });
+        }
+        Ok(())
+    }
+}
+
+/// Record numbers above 32 bits are rejected when the table is located, so a larger number here
+/// comes from damaged data and must not match any folder.
+fn key(reference: Reference) -> Key {
+    Key { number: u32::try_from(reference.number).unwrap_or(u32::MAX), sequence: reference.sequence }
+}
+
+fn flags(attributes: u32) -> u8 {
+    let mut flags = 0;
+    for (bit, value) in [(0x2, flag::HIDDEN), (0x4, flag::SYSTEM), (0x400, flag::REPARSE)] {
+        if attributes & bit != 0 {
+            flags |= value;
+        }
+    }
+    flags
+}
+
+/// Appends chunks to the index in table order, whatever order they arrive in.
+struct Collector {
+    next: usize,
+    waiting: BTreeMap<usize, Chunk>,
+    builder: Builder,
+    split: HashMap<u32, (Facts, Vec<EntryId>)>,
+    continuations: Vec<Continuation>,
+    unreadable: Vec<(u32, String)>,
+}
+
+impl Default for Collector {
+    fn default() -> Self {
+        Self {
+            next: 0,
+            waiting: BTreeMap::new(),
+            builder: Builder::new(Key { number: ROOT_RECORD, sequence: ROOT_RECORD as u16 }),
+            split: HashMap::new(),
+            continuations: Vec::new(),
+            unreadable: Vec::new(),
+        }
+    }
+}
+
+impl Collector {
+    fn add(&mut self, number: usize, chunk: Chunk) -> Result<(), Full> {
+        self.waiting.insert(number, chunk);
+        while let Some(chunk) = self.waiting.remove(&self.next) {
+            self.next += 1;
+            let first = self.builder.len() as EntryId;
+            for row in &chunk.rows {
+                push(&mut self.builder, &row.facts, row.parent, &chunk.names[row.name.clone()])?;
+            }
+            for split in chunk.split {
+                let entries = split.rows.map(|row| first + row as EntryId).collect();
+                self.split.insert(split.facts.key.number, (split.facts, entries));
+            }
+            if let Some(root) = chunk.root {
+                self.builder.set_root(root.modified, root.security);
+            }
+            self.continuations.extend(chunk.continuations);
+            self.unreadable.extend(chunk.unreadable);
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, meta: VolumeMeta) -> Result<VolumeIndex, Full> {
+        // Sizes first: a name and the size it needs can be in different records.
+        for part in &self.continuations {
+            if let Some(size) = part.size
+                && let Some((facts, entries)) = self.split.get_mut(&part.base.number)
+                && facts.key == part.base
+                && facts.flags & flag::DIR == 0
+            {
+                facts.size = size;
+                entries.iter().for_each(|entry| self.builder.set_size(*entry, size));
+            }
+        }
+        for part in &self.continuations {
+            if let Some((facts, _)) = self.split.get(&part.base.number)
+                && facts.key == part.base
+            {
+                for (parent, name) in &part.names {
+                    push(&mut self.builder, facts, *parent, name)?;
+                }
+            }
+        }
+        let mount = meta.mount.clone();
+        let (mut index, lost) = self.builder.finish(meta, &[EXTEND_RECORD]);
+        index.meta.unreadable.extend(
+            self.unreadable.into_iter().map(|(number, reason)| Unreadable { path: format!("{mount} file record {number}"), reason }),
+        );
+        index.meta.unreadable.extend(
+            lost.into_iter().map(|name| Unreadable { path: format!("{mount}...\\{name}"), reason: "its folder no longer exists".into() }),
+        );
+        Ok(index)
+    }
+}
+
+fn push(builder: &mut Builder, facts: &Facts, parent: Key, name: &[u8]) -> Result<EntryId, Full> {
+    let Facts { key, size, modified, flags, security } = *facts;
+    builder.push(NewEntry { name, parent, key, size, modified, flags, security })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+    use rustyseek_core::Source;
+    use rustyseek_core::synth::Random;
+    use rustyseek_ntfs::image::{ImageWriter, Layout, ROOT, RecordWriter, file_name, file_name_utf16, list_entry, standard_information};
+    use rustyseek_ntfs::runs::Run;
+
+    const RECORDS: u64 = 4096;
+    /// 14 November 2023, 22:13:20 UTC.
+    const WHEN: u32 = 1_700_000_000;
+    const WHEN_FILETIME: u64 = 116_444_736_000_000_000 + 1_700_000_000 * 10_000_000;
+
+    struct Disk {
+        writer: ImageWriter<Cursor<Vec<u8>>>,
+        layout: Layout,
+        next: u64,
+    }
+
+    impl Disk {
+        fn new(layout: Layout) -> Self {
+            Self { writer: ImageWriter::new(Cursor::new(Vec::new()), RECORDS, layout).unwrap(), layout, next: 24 }
+        }
+
+        fn record(&self, number: u64, in_use: bool, is_dir: bool, base: Option<Reference>) -> RecordWriter {
+            RecordWriter::new(self.layout.record_size, number as u32, 1, in_use, is_dir, base)
+        }
+
+        fn put(&mut self, build: impl FnOnce(&Self, Reference) -> RecordWriter) -> Reference {
+            let reference = Reference { number: self.next, sequence: 1 };
+            self.next += 1;
+            let record = build(self, reference).finish();
+            self.writer.put(reference.number, &record).unwrap();
+            reference
+        }
+
+        fn dir(&mut self, parent: Reference, name: &str, attributes: u32) -> Reference {
+            self.put(|disk, me| {
+                let mut r = disk.record(me.number, true, true, None);
+                r.resident(STANDARD_INFORMATION, None, &standard_information(WHEN_FILETIME, attributes, 500));
+                r.resident(FILE_NAME, None, &file_name(parent, name, 1));
+                r
+            })
+        }
+
+        fn file(&mut self, parent: Reference, name: &str, size: u64) -> Reference {
+            self.put(|disk, me| {
+                let mut r = disk.record(me.number, true, false, None);
+                r.resident(STANDARD_INFORMATION, None, &standard_information(WHEN_FILETIME, 0x20, 600));
+                r.resident(FILE_NAME, None, &file_name(parent, name, 1));
+                r.non_resident(DATA, 0, size, &[Run { start: Some(9), clusters: size.div_ceil(4096).max(1) }]);
+                r
+            })
+        }
+
+        fn image(self) -> Vec<u8> {
+            self.writer.finish().unwrap().into_inner()
+        }
+    }
+
+    fn meta() -> VolumeMeta {
+        VolumeMeta {
+            id: "test".into(),
+            mount: "X:\\".into(),
+            label: String::new(),
+            file_system: "NTFS".into(),
+            source: Source::Mft,
+            scanned_at: 0,
+            journal: None,
+            unreadable: Vec::new(),
+        }
+    }
+
+    const SETTINGS: Settings = Settings { workers: 4, chunk: 64 << 10 };
+
+    fn index(image: &Vec<u8>) -> VolumeIndex {
+        scan(|| Ok(image), meta(), SETTINGS, &Progress::default()).unwrap()
+    }
+
+    fn listing(index: &VolumeIndex) -> Vec<(String, u64)> {
+        let mut all: Vec<_> = (1..index.len() as u32).map(|e| (name::display(&index.path(e)).into_owned(), index.size(e))).collect();
+        all.sort();
+        all
+    }
+
+    fn expect(index: &VolumeIndex, expected: &[(&str, u64)]) {
+        let expected: Vec<(String, u64)> = expected.iter().map(|(p, s)| (p.to_string(), *s)).collect();
+        assert_eq!(listing(index), expected);
+    }
+
+    #[test]
+    fn a_small_volume() {
+        let mut disk = Disk::new(Layout::default());
+        let docs = disk.dir(ROOT, "Документы", 0x11);
+        let hidden = disk.dir(docs, "secret", 0x12);
+        disk.file(docs, "отчёт 🎉.pdf", 5 << 30);
+        disk.file(hidden, "keys.txt", 40);
+        disk.put(|d, me| {
+            // Small files are stored inside their record.
+            let mut r = d.record(me.number, true, false, None);
+            r.resident(STANDARD_INFORMATION, None, &standard_information(WHEN_FILETIME, 0x26, 0));
+            r.resident(FILE_NAME, None, &file_name(docs, "desktop.ini", 3));
+            r.resident(DATA, None, &[1; 129]);
+            r.resident(DATA, Some("stream"), &[1; 300]);
+            r
+        });
+        // Deleted files stay in the table, marked as unused.
+        disk.put(|d, me| {
+            let mut r = d.record(me.number, false, false, None);
+            r.resident(FILE_NAME, None, &file_name(docs, "deleted.txt", 1));
+            r
+        });
+        let index = index(&disk.image());
+        expect(
+            &index,
+            &[
+                ("X:\\Документы", 0),
+                ("X:\\Документы\\desktop.ini", 129),
+                ("X:\\Документы\\secret", 0),
+                ("X:\\Документы\\secret\\keys.txt", 40),
+                ("X:\\Документы\\отчёт 🎉.pdf", 5 << 30),
+            ],
+        );
+        assert!(index.meta.unreadable.is_empty(), "{:?}", index.meta.unreadable);
+        let find = |wanted: &str| (0..index.len() as u32).find(|e| index.name(*e) == wanted.as_bytes()).unwrap();
+        assert_eq!(index.modified(find("keys.txt")), WHEN);
+        assert_eq!(index.flags(find("desktop.ini")), flag::HIDDEN | flag::SYSTEM);
+        assert_eq!(index.flags(find("secret")), flag::DIR | flag::HIDDEN);
+        assert!(index.is_hidden(find("keys.txt")) && !index.is_hidden(find("отчёт 🎉.pdf")));
+    }
+
+    #[test]
+    fn hard_links_short_names_and_odd_characters() {
+        let mut disk = Disk::new(Layout::default());
+        let (a, b) = (disk.dir(ROOT, "a", 0), disk.dir(ROOT, "b", 0));
+        disk.put(|d, me| {
+            let mut r = d.record(me.number, true, false, None);
+            r.resident(STANDARD_INFORMATION, None, &standard_information(WHEN_FILETIME, 0, 0));
+            r.resident(FILE_NAME, None, &file_name(a, "first name.txt", 1));
+            r.resident(FILE_NAME, None, &file_name(a, "FIRSTN~1.TXT", 2));
+            r.resident(FILE_NAME, None, &file_name(b, "second name.txt", 0));
+            r.resident(DATA, None, &[0; 7]);
+            r
+        });
+        let lone = [0x61, 0xD83D, 0x62];
+        disk.put(|d, me| {
+            let mut r = d.record(me.number, true, false, None);
+            r.resident(FILE_NAME, None, &file_name_utf16(a, &lone, 0));
+            r
+        });
+        let index = index(&disk.image());
+        assert_eq!(index.len() - 1, 5);
+        let odd = (0..index.len() as u32).find(|e| name::to_utf16(&index.name(*e)) == lone).expect("the odd name is kept exactly");
+        assert_eq!(index.path(odd)[..5], *b"X:\\a\\");
+        let sizes: Vec<_> = listing(&index).into_iter().filter(|(p, _)| p.ends_with(" name.txt")).collect();
+        assert_eq!(sizes, [("X:\\a\\first name.txt".into(), 7), ("X:\\b\\second name.txt".into(), 7)]);
+    }
+
+    #[test]
+    fn attributes_spread_over_several_records() {
+        let mut disk = Disk::new(Layout::default());
+        let dir = disk.dir(ROOT, "d", 0);
+        // One name here, the size and a second name elsewhere, the continuations coming both
+        // before and after the base record.
+        let base = Reference { number: disk.next + 1, sequence: 1 };
+        let before = disk.put(|d, me| {
+            let mut r = d.record(me.number, true, false, Some(base));
+            r.non_resident(DATA, 0, 123_456, &[Run { start: Some(50), clusters: 31 }]);
+            r
+        });
+        let after = Reference { number: base.number + 1, sequence: 1 };
+        let stale = Reference { number: base.number + 2, sequence: 1 };
+        disk.put(|d, me| {
+            let mut r = d.record(me.number, true, false, None);
+            r.resident(STANDARD_INFORMATION, None, &standard_information(WHEN_FILETIME, 0x2, 0));
+            let list = [
+                list_entry(FILE_NAME, 0, base.number, 1),
+                list_entry(FILE_NAME, 0, after.number, 1),
+                list_entry(DATA, 0, before.number, 1),
+            ];
+            r.resident(ATTRIBUTE_LIST, None, &list.concat());
+            r.resident(FILE_NAME, None, &file_name(dir, "one.bin", 1));
+            r
+        });
+        assert_eq!(disk.next, after.number);
+        disk.put(|d, me| {
+            let mut r = d.record(me.number, true, false, Some(base));
+            r.resident(FILE_NAME, None, &file_name(ROOT, "two.bin", 1));
+            r.non_resident(DATA, 31, 0, &[Run { start: Some(90), clusters: 5 }]);
+            r
+        });
+        assert_eq!(disk.next, stale.number);
+        disk.put(|d, me| {
+            // Left over from an earlier file that used the same base record.
+            let mut r = d.record(me.number, true, false, Some(Reference { sequence: 77, ..base }));
+            r.resident(FILE_NAME, None, &file_name(ROOT, "stale.bin", 1));
+            r
+        });
+        // A folder whose only name is in another record.
+        let folder = Reference { number: disk.next, sequence: 1 };
+        disk.put(|d, me| {
+            let mut r = d.record(me.number, true, true, None);
+            r.resident(STANDARD_INFORMATION, None, &standard_information(WHEN_FILETIME, 0, 9));
+            r.resident(ATTRIBUTE_LIST, None, &list_entry(FILE_NAME, 0, me.number + 1, 1));
+            r
+        });
+        disk.put(|d, me| {
+            let mut r = d.record(me.number, true, true, Some(folder));
+            r.resident(FILE_NAME, None, &file_name(ROOT, "far", 1));
+            r
+        });
+        disk.file(folder, "inside.txt", 3);
+        let index = index(&disk.image());
+        expect(&index, &[("X:\\d", 0), ("X:\\d\\one.bin", 123_456), ("X:\\far", 0), ("X:\\far\\inside.txt", 3), ("X:\\two.bin", 123_456)]);
+        let two = (0..index.len() as u32).find(|e| index.name(*e) == b"two.bin").unwrap();
+        assert_eq!((index.modified(two), index.flags(two)), (WHEN, flag::HIDDEN));
+    }
+
+    #[test]
+    fn internal_files_are_left_out_and_lost_ones_reported() {
+        let mut disk = Disk::new(Layout::default());
+        let extend = Reference { number: 11, sequence: 11 };
+        let internal = disk.dir(extend, "$RmMetadata", 0x6);
+        disk.file(internal, "$TxfLog", 10);
+        disk.file(extend, "$UsnJrnl", 10);
+        disk.file(ROOT, "$not internal.txt", 1);
+        disk.file(Reference { number: 3000, sequence: 1 }, "orphan.txt", 1);
+        let index = index(&disk.image());
+        expect(&index, &[("X:\\$not internal.txt", 1)]);
+        assert_eq!(
+            index.meta.unreadable,
+            [Unreadable { path: "X:\\...\\orphan.txt".into(), reason: "its folder no longer exists".into() }]
+        );
+    }
+
+    #[test]
+    fn damaged_records_are_reported_and_do_not_affect_others() {
+        let mut disk = Disk::new(Layout::default());
+        let dir = disk.dir(ROOT, "d", 0);
+        for i in 0..100 {
+            disk.file(dir, &format!("{i:03}.txt"), i);
+        }
+        let mut image = disk.image();
+        let mft = Mft::locate(&image).unwrap();
+        let at = |number: usize| mft.boot.mft as usize + number * 1024;
+        image[at(40) + 510] ^= 0xFF; // interrupted write
+        image[at(50)..at(50) + 4].copy_from_slice(b"BAAD");
+        image[at(60) + 0x48 + 4] = 0xFF; // impossible attribute length
+        image[at(60) + 0x48 + 7] = 0xFF;
+        let index = index(&image);
+        assert_eq!(index.len() - 1, 98);
+        let numbers: Vec<&str> = index.meta.unreadable.iter().map(|u| u.path.as_str()).collect();
+        assert_eq!(numbers, ["X:\\ file record 40", "X:\\ file record 50", "X:\\ file record 60"]);
+    }
+
+    /// A few thousand files of every kind.
+    fn busy_disk(layout: Layout) -> Vec<u8> {
+        let mut random = Random::new(11);
+        let mut disk = Disk::new(layout);
+        let mut dirs = vec![ROOT];
+        while disk.next < RECORDS - 2 {
+            let parent = dirs[random.below(dirs.len())];
+            if random.below(6) == 0 {
+                let name = format!("{}{}", rustyseek_core::synth::folder_name(&mut random), disk.next);
+                dirs.push(disk.dir(parent, &name, 0));
+            } else {
+                let name = format!("{}{}", disk.next, rustyseek_core::synth::file_name(&mut random));
+                disk.file(parent, &name, random.number() >> 30);
+            }
+        }
+        disk.image()
+    }
+
+    #[test]
+    fn the_result_does_not_depend_on_layout_or_threads() {
+        let reference = listing(&index(&busy_disk(Layout::default())));
+        assert_eq!(reference.len() as u64, RECORDS - 2 - 24);
+        for layout in [
+            Layout { pieces: 9, ..Layout::default() },
+            Layout { pieces: 20, list: true, ..Layout::default() },
+            Layout { cluster_size: 512, pieces: 3, ..Layout::default() },
+            Layout { record_size: 4096, ..Layout::default() },
+        ] {
+            let image = busy_disk(layout);
+            for settings in [SETTINGS, Settings { workers: 1, chunk: 4096 }, Settings { workers: 16, chunk: 32 << 10 }] {
+                let progress = Progress::default();
+                let index = scan(|| Ok(&image), meta(), settings, &progress).unwrap();
+                assert_eq!(listing(&index), reference, "{layout:?} {settings:?}");
+                assert_eq!(progress.fraction(), Some(1.0));
+                assert_eq!(progress.entries(), RECORDS - 2 - 24 + 1); // and $Extend
+            }
+        }
+    }
+
+    #[test]
+    fn unreadable_sectors_cost_only_the_records_in_them() {
+        struct BadSector<'a>(&'a Vec<u8>, Range<u64>);
+        impl ReadAt for BadSector<'_> {
+            fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
+                if offset < self.1.end && self.1.start < offset + buffer.len() as u64 {
+                    return Err(io::Error::from_raw_os_error(23));
+                }
+                self.0.read_exact_at(offset, buffer)
+            }
+        }
+        let image = busy_disk(Layout::default());
+        let at = Mft::locate(&image).unwrap().boot.mft + 2000 * 1024;
+        let index = scan(|| Ok(BadSector(&image, at..at + 4096)), meta(), SETTINGS, &Progress::default()).unwrap();
+        let bad: Vec<_> = index.meta.unreadable.iter().filter(|u| u.path.contains("file record")).collect();
+        assert_eq!(bad.len(), 4, "{bad:?}");
+        assert!(index.len() > 3_500);
+    }
+
+    #[test]
+    fn random_damage_never_panics() {
+        let good = busy_disk(Layout { pieces: 5, list: true, ..Layout::default() });
+        let mft = Mft::locate(&good).unwrap();
+        let start = mft.boot.mft as usize;
+        let mut random = Random::new(5);
+        let mut survived = 0;
+        for round in 0..150 {
+            let mut image = good.clone();
+            let range = if round % 3 == 0 { 0..start + 24 * 1024 } else { 0..image.len() };
+            for _ in 0..1 + random.below(400) {
+                let at = range.start + random.below(range.len());
+                image[at] = random.number() as u8;
+            }
+            survived += scan(|| Ok(&image), meta(), SETTINGS, &Progress::default()).is_ok() as u32;
+        }
+        assert!(survived > 50, "{survived}");
+    }
+}

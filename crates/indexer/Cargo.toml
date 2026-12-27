@@ -1,0 +1,21 @@
+[package]
+name = "rustyseek-indexer"
+description = "Fills the index from the NTFS MFT or from a parallel folder scan"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+rustyseek-core.workspace = true
+rustyseek-ntfs.workspace = true
+rustyseek-win.workspace = true
+rayon.workspace = true
+
+[dev-dependencies]
+rustyseek-ntfs = { workspace = true, features = ["image-builder"] }
+
+[lints]
+workspace = true

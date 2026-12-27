@@ -1,0 +1,6 @@
+[target.x86_64-pc-windows-msvc]
+# The Microsoft linker fails with LNK1104 when a path exceeds 260 characters, which happens in
+# deeply nested folders. The linker that ships with Rust has no such limit and is faster.
+linker = "rust-lld"
+# Include the C runtime, so that the program starts on a PC without the Visual C++ package.
+rustflags = ["-C", "target-feature=+crt-static"]

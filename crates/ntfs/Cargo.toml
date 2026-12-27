@@ -1,0 +1,16 @@
+[package]
+name = "rustyseek-ntfs"
+description = "Read-only NTFS boot sector and MFT parser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# Builds small NTFS images in memory. Only tests and benchmarks need it.
+image-builder = []
+
+[lints]
+workspace = true
