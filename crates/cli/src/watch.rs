@@ -1,8 +1,10 @@
 //! `rsk watch`: keeps the index up to date while it is being searched, and tells what is going on.
 
 use std::collections::BTreeMap;
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::io::{self, IsTerminal, Write};
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::thread::JoinHandle;
 
 use rustyseek_core::{Options, Sort};
 use rustyseek_indexer::live::{Drive, Drives, Happened, Log, Monitor, Notice, Phase, Settings};
@@ -10,8 +12,8 @@ use rustyseek_indexer::unix_now;
 use rustyseek_win::{Place, places};
 
 use crate::args::Args;
-use crate::show::{Out, bytes, count, millis};
-use crate::{data, kind_to_skip, options, show_results};
+use crate::show::{Out, bytes, count, millis, printable};
+use crate::{data, kind_to_skip, next_line, options, search_for};
 
 /// The drives somebody asked for, or all that make sense.
 pub struct Wanted {
@@ -34,17 +36,38 @@ impl Drives for Wanted {
     }
 }
 
-/// Several threads have something to say while somebody may be typing.
-struct Console {
-    has_prompt: bool,
+/// Prints what the threads that follow the drives have to say. A console takes no text as long as
+/// somebody is marking some in it. That must not hold up anybody, so this happens on another thread.
+struct Printer {
+    /// `None` is the end.
+    texts: Sender<Option<String>>,
+    thread: Mutex<Option<JoinHandle<()>>>,
 }
 
-impl Console {
-    fn say(&self, text: &str) {
-        let mut out = io::stdout().lock();
-        let _ = if self.has_prompt { write!(out, "\r{text}\n{PROMPT}") } else { writeln!(out, "{text}") };
-        let _ = out.flush();
+impl Printer {
+    fn new(print: impl Fn(&str) + Send + 'static) -> Self {
+        let (texts, waiting) = channel::<Option<String>>();
+        let thread = std::thread::spawn(move || waiting.iter().map_while(|text| text).for_each(|text| print(&text)));
+        Self { texts, thread: Mutex::new(Some(thread)) }
     }
+
+    fn say(&self, text: String) {
+        let _ = self.texts.send(Some(text));
+    }
+
+    /// Returns when everything has been printed.
+    fn finish(&self) {
+        let _ = self.texts.send(None);
+        let thread = self.thread.lock().unwrap_or_else(PoisonError::into_inner).take();
+        thread.into_iter().for_each(|thread| drop(thread.join()));
+    }
+}
+
+/// Somebody may be typing meanwhile.
+fn print(text: &str, has_prompt: bool) {
+    let mut out = io::stdout().lock();
+    let _ = if has_prompt { write!(out, "\r{text}\n{PROMPT}") } else { writeln!(out, "{text}") };
+    let _ = out.flush();
 }
 
 const PROMPT: &str = "rsk> ";
@@ -55,6 +78,23 @@ struct Totals {
     added: u64,
     changed: u64,
     removed: u64,
+}
+
+/// Saves the indexes, however the command ends. The program may end only after that.
+#[derive(Clone)]
+struct Stop(Arc<RwLock<Monitor>>, Arc<Printer>);
+
+impl Stop {
+    fn now(&self) {
+        self.0.write().unwrap_or_else(PoisonError::into_inner).stop();
+        self.1.finish();
+    }
+}
+
+impl Drop for Stop {
+    fn drop(&mut self) {
+        self.now();
+    }
 }
 
 pub fn run(mut args: Args, out: &mut Out) -> Result<(), String> {
@@ -81,10 +121,11 @@ pub fn run(mut args: Args, out: &mut Out) -> Result<(), String> {
     out.flush();
 
     let totals: Arc<Mutex<BTreeMap<String, Totals>>> = Arc::default();
-    let console = Console { has_prompt: io::stdin().is_terminal() && io::stdout().is_terminal() };
+    let has_prompt = io::stdin().is_terminal() && io::stdout().is_terminal();
+    let printer = Arc::new(Printer::new(move |text| print(text, has_prompt)));
     let settings = Settings { drives: Box::new(wanted), folder: Some(data::folder_for_writing()?), folders_only, is_detailed };
     let monitor = Monitor::start(settings, {
-        let totals = totals.clone();
+        let (totals, printer) = (totals.clone(), printer.clone());
         move |mount, notice| {
             if let Notice::Changed { log, .. } = &notice {
                 let mut totals = totals.lock().unwrap_or_else(PoisonError::into_inner);
@@ -94,35 +135,38 @@ pub fn run(mut args: Args, out: &mut Out) -> Result<(), String> {
                 total.removed += log.removed;
             }
             if let Some(text) = describe(mount, notice) {
-                console.say(&text);
+                printer.say(text);
             }
         }
     })
     .map_err(|e| format!("cannot watch the drives: {e}"))?;
-    // Whoever ends the program waits until the indexes have been saved.
     let monitor = Arc::new(RwLock::new(monitor));
-    let to_stop = monitor.clone();
-    rustyseek_win::before_exit(move || to_stop.write().unwrap_or_else(PoisonError::into_inner).stop())
-        .map_err(|e| format!("cannot react to Ctrl+C: {e}"))?;
+    let stop = Stop(monitor.clone(), printer);
+    let to_stop = stop.clone();
+    rustyseek_win::before_exit(move || to_stop.now()).map_err(|e| format!("cannot react to Ctrl+C: {e}"))?;
 
-    for line in io::stdin().lock().lines() {
-        let line = line.map_err(|e| format!("cannot read what was typed: {e}"))?;
+    while let Some(line) = next_line(out)? {
+        // Writing can take any time, see `Printer`, and nothing may be locked meanwhile.
+        let mut answer = Vec::new();
         let monitor = monitor.read().unwrap_or_else(PoisonError::into_inner);
         match line.trim() {
             "exit" => break,
             "" => {
                 let totals = totals.lock().unwrap_or_else(PoisonError::into_inner);
-                for drive in monitor.drives() {
-                    out.line(&state(&drive, &totals.get(drive.mount()).cloned().unwrap_or_default()));
-                }
+                let state = |drive: &Arc<Drive>| state(drive, &totals.get(drive.mount()).cloned().unwrap_or_default());
+                answer.extend(monitor.drives().iter().map(state));
             }
-            text => monitor.search(|catalog| show_results(catalog, text, &Options { now: unix_now() as u32, ..options.clone() }, out)),
+            text => {
+                let options = Options { now: unix_now() as u32, ..options.clone() };
+                monitor.search(|catalog| search_for(catalog, text, &options, |line| answer.push(line.to_string())));
+            }
         }
+        drop(monitor);
+        answer.iter().for_each(|line| out.line(line));
         out.flush();
-        print!("\n{PROMPT}");
-        let _ = io::stdout().flush();
+        let _ = write!(io::stdout(), "\n{PROMPT}");
     }
-    monitor.write().unwrap_or_else(PoisonError::into_inner).stop();
+    drop(stop);
     Ok(())
 }
 
@@ -150,10 +194,10 @@ fn lines(log: &Log) -> String {
     const MOST: usize = 40;
     let all = log.lines.as_deref().unwrap_or_default();
     let line = |happened: &Happened| match happened {
-        Happened::Added(path) => format!("+ {path}"),
-        Happened::Removed(path) => format!("- {path}"),
-        Happened::Changed(path) => format!("~ {path}"),
-        Happened::Moved(from, to) => format!("> {from}  ->  {to}"),
+        Happened::Added(path) => format!("+ {}", printable(path)),
+        Happened::Removed(path) => format!("- {}", printable(path)),
+        Happened::Changed(path) => format!("~ {}", printable(path)),
+        Happened::Moved(from, to) => format!("> {}  ->  {}", printable(from), printable(to)),
     };
     let mut lines: Vec<String> = all.iter().take(MOST).map(line).collect();
     if all.len() > MOST {
@@ -190,6 +234,26 @@ fn state(drive: &Drive, totals: &Totals) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whoever_has_something_to_say_does_not_wait_for_the_console() {
+        let (printed, marking) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(())));
+        let printer = Printer::new({
+            let (printed, marking) = (printed.clone(), marking.clone());
+            move |text| {
+                let _somebody_is_marking_text = marking.lock().unwrap();
+                printed.lock().unwrap().push(text.to_string());
+            }
+        });
+        let marked = marking.lock().unwrap();
+        ["one", "two", "three"].iter().for_each(|text| printer.say(text.to_string()));
+        assert!(printed.lock().unwrap().is_empty());
+        drop(marked);
+        printer.finish();
+        assert_eq!(*printed.lock().unwrap(), ["one", "two", "three"]);
+        // Two threads can end the program.
+        printer.finish();
+    }
 
     #[test]
     fn changes_are_described_but_not_all_of_thousands() {

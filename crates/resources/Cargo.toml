@@ -1,0 +1,12 @@
+[package]
+name = "rustyseek-resources"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Puts icon, version and manifest into the RustySeek programs"
+
+[lints]
+workspace = true

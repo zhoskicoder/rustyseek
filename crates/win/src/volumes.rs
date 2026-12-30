@@ -4,7 +4,7 @@ use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
-    GetVolumePathNamesForVolumeNameW, QueryDosDeviceW,
+    GetVolumeNameForVolumeMountPointW, GetVolumePathNamesForVolumeNameW, QueryDosDeviceW,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetThreadErrorMode};
 
@@ -34,11 +34,20 @@ pub struct Volume {
     pub details: Result<Details, String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl Volume {
+    /// The drive letter, or whatever else its paths begin with.
+    pub fn mount(&self) -> &str {
+        self.mounts.first().map_or("", |mount| mount)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Details {
     pub label: String,
     /// `NTFS`, `FAT32`, `exFAT`, `ReFS`, ...
     pub file_system: String,
+    /// Given when the medium was formatted.
+    pub serial: u32,
     pub size: u64,
     pub free: u64,
 }
@@ -71,11 +80,30 @@ pub fn places() -> io::Result<Vec<Place>> {
         let root = format!("{letter}:\\");
         let known = all.iter().flat_map(|place| &place.mounts).any(|m| m.eq_ignore_ascii_case(&root));
         if !known && !is_substitute(letter) {
-            all.push(place(root.clone(), vec![root]));
+            let kind = kind(&root);
+            // A server might have to answer that.
+            let id = if kind == Kind::Network { None } else { volume_at(&root) };
+            add_letter(&mut all, Place { id: id.unwrap_or(root.clone()), mounts: vec![root], kind });
         }
     }
     all.sort_by_key(|place| (place.mounts.is_empty(), place.mounts.first().cloned()));
     Ok(all)
+}
+
+/// A volume can have been given its letter after it was listed, or have appeared after that.
+fn add_letter(all: &mut Vec<Place>, new: Place) {
+    match all.iter_mut().find(|place| place.id == new.id) {
+        Some(place) => place.mounts.splice(..0, new.mounts).for_each(drop),
+        None => all.push(new),
+    }
+}
+
+/// The `\\?\Volume{...}\` that a drive letter belongs to, if the mount manager knows it.
+fn volume_at(root: &str) -> Option<String> {
+    let (root, mut id) = (wide(root), [0; 64]);
+    // SAFETY: the path is null-terminated and the buffer is writable for the length given.
+    let ok = unsafe { GetVolumeNameForVolumeMountPointW(root.as_ptr(), id.as_mut_ptr(), id.len() as u32) };
+    (ok != 0).then(|| from_wide(&id))
 }
 
 /// As [`places`], with everything there is to know about each volume.
@@ -84,11 +112,17 @@ pub fn volumes() -> io::Result<Vec<Volume>> {
 }
 
 impl Place {
-    /// Asks the drive itself. If it is a server that cannot be reached, this can take a minute.
+    /// Asks the file system, which can take a minute if it is on a server that cannot be reached.
+    pub fn details(&self) -> Result<Details, String> {
+        let _quiet = QuietErrors::new();
+        details(&wide(&self.id)).map_err(|error| crate::explain(&error))
+    }
+
+    /// As [`details`](Self::details), and asks the device as well.
     pub fn examine(self) -> Volume {
         let _quiet = QuietErrors::new();
         let device = if self.kind == Kind::Network { Device::default() } else { Device::query(&self.id) };
-        let details = details(&wide(&self.id)).map_err(|error| crate::explain(&error));
+        let details = self.details();
         Volume { id: self.id, mounts: self.mounts, kind: self.kind, device, details }
     }
 }
@@ -158,6 +192,7 @@ fn kind(id: &str) -> Kind {
 fn details(root: &[u16]) -> io::Result<Details> {
     let mut label = [0; 261];
     let mut file_system = [0; 261];
+    let mut serial = 0;
     // SAFETY: the path is null-terminated, both buffers are writable for the lengths given, and
     // the results that are not wanted may be null.
     check(unsafe {
@@ -165,7 +200,7 @@ fn details(root: &[u16]) -> io::Result<Details> {
             root.as_ptr(),
             label.as_mut_ptr(),
             label.len() as u32,
-            null_mut(),
+            &mut serial,
             null_mut(),
             null_mut(),
             file_system.as_mut_ptr(),
@@ -175,7 +210,7 @@ fn details(root: &[u16]) -> io::Result<Details> {
     let (mut size, mut free) = (0, 0);
     // SAFETY: the path is null-terminated and both results are writable; the first may be null.
     check(unsafe { GetDiskFreeSpaceExW(root.as_ptr(), null_mut(), &mut size, &mut free) })?;
-    Ok(Details { label: from_wide(&label), file_system: from_wide(&file_system), size, free })
+    Ok(Details { label: from_wide(&label), file_system: from_wide(&file_system), serial, size, free })
 }
 
 /// Whether a drive letter is an alias for a folder, made with `subst`.
@@ -210,6 +245,20 @@ impl Drop for QuietErrors {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Otherwise it would be another drive for a moment, with an index of its own.
+    #[test]
+    fn a_letter_that_appears_during_the_list_belongs_to_its_volume() {
+        let c = places().unwrap().into_iter().find(|place| place.mounts.iter().any(|mount| mount == r"C:\")).unwrap();
+        assert_eq!(volume_at(r"C:\"), Some(c.id.clone()));
+        assert_eq!(volume_at(r"C:\no such folder\"), None);
+        let drive = |mounts: &[&str]| Place { mounts: mounts.iter().map(|mount| mount.to_string()).collect(), ..c.clone() };
+        let mut all = vec![drive(&[r"D:\folder\"])];
+        add_letter(&mut all, drive(&[r"E:\"]));
+        assert_eq!(all, [drive(&[r"E:\", r"D:\folder\"])]);
+        add_letter(&mut all, Place { id: r"Z:\".into(), ..drive(&[r"Z:\"]) });
+        assert_eq!(all.len(), 2);
+    }
 
     #[test]
     fn the_system_drive_is_found() {

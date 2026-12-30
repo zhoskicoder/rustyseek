@@ -361,7 +361,7 @@ mod tests {
         }
 
         fn examine(&self, place: Place) -> Volume {
-            let details = Ok(Details { label: String::new(), file_system: "exFAT".into(), size: 0, free: 0 });
+            let details = Ok(Details { file_system: "exFAT".into(), ..Details::default() });
             Volume { id: place.id, mounts: place.mounts, kind: place.kind, device: Device::default(), details }
         }
     }

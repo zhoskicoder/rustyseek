@@ -1,6 +1,7 @@
 //! The boot sector: where the MFT is and how large things are.
 
-use crate::{Error, u16_at, u64_at};
+use crate::runs::Run;
+use crate::{Error, ReadAt, u16_at, u64_at};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Boot {
@@ -60,6 +61,24 @@ impl Boot {
                 .ok_or(Error::Damaged("the MFT lies outside the volume"))
         };
         Ok(Self { cluster_size, record_size: record_size as usize, volume_size, mft: locate(mft)?, mft_mirror: locate(mirror)? })
+    }
+
+    /// Where a run is on the volume, in bytes: its beginning and its length.
+    pub(crate) fn place(&self, run: Run) -> Result<(u64, u64), Error> {
+        let start = run.start.ok_or(Error::Damaged("a hole where there should be data"))?.checked_mul(self.cluster_size);
+        let length = run.clusters.checked_mul(self.cluster_size);
+        start
+            .zip(length)
+            .filter(|(start, length)| start.checked_add(*length).is_some_and(|end| end <= self.volume_size))
+            .ok_or(Error::Damaged("clusters outside the volume"))
+    }
+
+    /// Reads the beginning of a run: `most` bytes, or a few more because only whole clusters are read.
+    pub fn read(&self, volume: &impl ReadAt, run: Run, most: usize) -> Result<Vec<u8>, Error> {
+        let (start, length) = self.place(run)?;
+        let mut bytes = vec![0; length.min((most as u64).next_multiple_of(self.cluster_size)) as usize];
+        volume.read_exact_at(start, &mut bytes)?;
+        Ok(bytes)
     }
 }
 

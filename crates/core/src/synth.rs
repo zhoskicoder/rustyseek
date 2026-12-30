@@ -145,8 +145,10 @@ pub fn volume(entries: usize, seed: u64) -> VolumeIndex {
         }
         let size = if is_folder { 0 } else { random.number() >> (30 + random.below(34)) };
         let modified = NOW - (random.number() >> (36 + random.below(20))) as u32;
+        // On a real drive too, many folders share a few permissions.
+        let security = 256 + i as u32 / 8 % 500;
         builder
-            .push(NewEntry { name: name.as_bytes(), parent, key, size, modified, flags, security: 0 })
+            .push(NewEntry { name: name.as_bytes(), parent, key, size, modified, flags, security })
             .expect("synthetic volumes stay far below the limits");
         if is_folder {
             folders.push(key);

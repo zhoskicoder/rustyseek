@@ -2,16 +2,17 @@
 
 use std::io;
 use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use rustyseek_core::store::{self, LoadError};
 use rustyseek_core::{Catalog, Source, Track, VolumeIndex};
-use rustyseek_win::{DriveWatch, Event, Kind, Place, ReleaseWatch, Volume, explain, wait};
+use rustyseek_win::{Details, DriveWatch, Event, Kind, Place, ReleaseWatch, Volume, explain, wait};
 
 use super::watch::{self, Watch};
-use super::{Context, End, Notice, Shared, journal};
+use super::{CatchUp, Context, End, Notice, Shared, journal};
 use crate::folders::verbatim;
 use crate::{Progress, scan_folders, scan_ntfs};
 
@@ -26,9 +27,16 @@ const TRY_UNUSABLE: Duration = Duration::from_secs(60);
 /// trying for almost six seconds.
 const KEEP_AWAY: Duration = Duration::from_secs(10);
 /// How long to wait before trying again after an error.
-const TRY_AGAIN: Duration = Duration::from_secs(10);
+const TRY_AGAIN: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 10_000 });
+/// How often to try the change journal without success before watching the folders instead.
+const TRY_JOURNAL: u32 = 2;
 /// A drive rests this many times as long as its last scan took before it is scanned again.
 const REST: u32 = 10;
+/// How long to wait for what a drive has to say. If it takes longer, the others go first.
+const A_MOMENT: Duration = Duration::from_millis(50);
+/// How long to wait for all drives at the end. Saving takes a few seconds, but a drive that has
+/// stopped answering could take for ever.
+const LAST_WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 20 });
 
 /// Which drives to follow.
 pub trait Drives: Send + Sync {
@@ -37,6 +45,12 @@ pub trait Drives: Send + Sync {
 
     fn examine(&self, place: Place) -> Volume {
         place.examine()
+    }
+
+    /// Whether the drive keeps a change journal that can be used here. That can change at any time.
+    fn has_journal(&self, volume: &Volume) -> bool {
+        volume.details.as_ref().is_ok_and(|details| details.file_system == "NTFS")
+            && rustyseek_win::open_volume(&volume.id).and_then(|volume| rustyseek_win::journal_info(&volume)).is_ok()
     }
 }
 
@@ -80,8 +94,13 @@ pub struct Drive {
     index: OnceLock<Shared>,
     phase: Mutex<Phase>,
     stop: Arc<Event>,
+    /// The one it has now. That in `volume` can be out of date.
+    label: Mutex<String>,
+    /// Set when it was given another one.
+    relabeled: Arc<Event>,
     /// Not to be scanned before this.
     rests_until: Mutex<Instant>,
+    catch_up: CatchUp,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -91,21 +110,28 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Drive {
     fn new(volume: Volume) -> io::Result<Self> {
         Ok(Self {
-            volume,
             index: OnceLock::new(),
             phase: Mutex::new(Phase::Starting),
             stop: Arc::new(Event::new()?),
+            label: Mutex::new(volume.details.as_ref().map_or(String::new(), |details| details.label.clone())),
+            relabeled: Arc::new(Event::new()?),
+            volume,
             rests_until: Mutex::new(Instant::now()),
+            catch_up: CatchUp::new()?,
         })
     }
 
-    /// The drive letter, or whatever else its paths begin with.
+    /// See [`Volume::mount`].
     pub fn mount(&self) -> &str {
-        self.volume.mounts.first().map_or("", |mount| mount)
+        self.volume.mount()
     }
 
     pub fn index(&self) -> Option<&Shared> {
         self.index.get()
+    }
+
+    pub fn catch_up(&self) -> &CatchUp {
+        &self.catch_up
     }
 
     pub fn phase(&self) -> Phase {
@@ -116,7 +142,8 @@ impl Drive {
         *lock(&self.phase) = phase;
     }
 
-    fn publish(&self, index: VolumeIndex) -> &Shared {
+    fn publish(&self, mut index: VolumeIndex) -> &Shared {
+        index.meta.label = lock(&self.label).clone();
         let mut index = Some(index);
         let shared = self.index.get_or_init(|| Shared::new(index.take().expect("used only once")));
         index.into_iter().for_each(|index| shared.replace(index));
@@ -127,9 +154,12 @@ impl Drive {
     fn run(&self, settings: &Settings, notify: &dyn Fn(Notice)) -> Ended {
         let file = settings.folder.as_ref().map(|folder| crate::file_for(folder, &self.volume.id));
         let set_phase = |phase| self.set_phase(phase);
+        let renew_label = || self.renew_label(&*settings.drives);
         let context = |release| Context {
             stop: &self.stop,
             release,
+            relabeled: Some((&self.relabeled, &renew_label)),
+            catch_up: &self.catch_up,
             file: file.clone(),
             is_detailed: settings.is_detailed,
             set_phase: &set_phase,
@@ -138,11 +168,15 @@ impl Drive {
         self.load(&context(None));
 
         let mut last_trouble = None;
+        // How often in a row it could not be brought up to date with the journal.
+        let mut failures = 0;
         let ended = loop {
-            let uses_journal = !settings.folders_only && self.has_journal();
+            let uses_journal = failures < TRY_JOURNAL && !settings.folders_only && settings.drives.has_journal(&self.volume);
             // Windows can only eject a drive on which nothing is open.
-            let release = rustyseek_win::open_folder(self.mount()).and_then(|root| Ok((ReleaseWatch::new(&root)?, root))).ok();
+            let watch = |root| Ok((ReleaseWatch::new(&root, self.relabeled.clone())?, root));
+            let release = rustyseek_win::open_folder(self.mount()).and_then(watch).ok();
             let end = self.follow(uses_journal, &context(release.as_ref().map(|(watch, _)| watch.wanted().clone())));
+            let was_current = matches!(self.phase(), Phase::Current);
             if let Some((watch, root)) = release {
                 drop(root);
                 watch.done();
@@ -152,8 +186,7 @@ impl Drive {
                 End::Released => break Ended::Released,
                 End::Behind(why) | End::Failed(why) => why,
             };
-            let place = Place { id: self.volume.id.clone(), mounts: self.volume.mounts.clone(), kind: self.volume.kind };
-            if settings.drives.examine(place).details.is_err() {
+            if !self.is_there(&*settings.drives) {
                 break Ended::Missing;
             }
             self.set_phase(Phase::Trouble(why.clone()));
@@ -161,7 +194,9 @@ impl Drive {
                 notify(Notice::Trouble(why.clone()));
                 last_trouble = Some(why);
             }
-            if context(None).interruption(TRY_AGAIN).is_some() {
+            failures = if uses_journal && !was_current { failures + 1 } else { 0 };
+            let pause = if failures == TRY_JOURNAL { Duration::ZERO } else { TRY_AGAIN };
+            if context(None).interruption(pause).is_some() {
                 break Ended::Stopped;
             }
         };
@@ -175,17 +210,35 @@ impl Drive {
         ended
     }
 
-    /// Whether the drive keeps a change journal that can be used here. That can change at any time.
-    fn has_journal(&self) -> bool {
-        self.volume.details.as_ref().is_ok_and(|details| details.file_system == "NTFS")
-            && rustyseek_win::open_volume(&self.volume.id).and_then(|volume| rustyseek_win::journal_info(&volume)).is_ok()
+    /// Asks the drive whether it can still be used, with the medium that was in it at the beginning.
+    fn is_there(&self, drives: &dyn Drives) -> bool {
+        self.details(drives).is_some()
+    }
+
+    /// What the drive is like now. `None` if the medium that was in it at the beginning cannot be used.
+    fn details(&self, drives: &dyn Drives) -> Option<Details> {
+        let Volume { id, mounts, kind, details, .. } = &self.volume;
+        let now = drives.examine(Place { id: id.clone(), mounts: mounts.clone(), kind: *kind }).details.ok()?;
+        let then = details.as_ref().ok()?;
+        ((now.serial, &now.file_system) == (then.serial, &then.file_system)).then_some(now)
+    }
+
+    /// Asks the drive for its label and brings the index up to date with it.
+    fn renew_label(&self, drives: &dyn Drives) {
+        let Some(Details { label, .. }) = self.details(drives) else { return };
+        lock(&self.label).clone_from(&label);
+        if let Some(index) = self.index() {
+            index.write(|index| index.meta.label = label);
+        }
     }
 
     /// What was saved last time can be searched until something better is there.
     fn load(&self, context: &Context) {
-        let Some(file) = &context.file else { return };
+        let (Some(file), Ok(details)) = (&context.file, &self.volume.details) else { return };
         let started = Instant::now();
         match store::load(file) {
+            // Another card in the same slot. What is on this one, a scan will tell.
+            Ok(index) if !index.meta.is_of(details.serial, &details.file_system) => {}
             Ok(mut index) => {
                 index.set_mount(self.mount().into());
                 if index.meta.source == Source::Mft {
@@ -210,7 +263,7 @@ impl Drive {
             // Watching begins before the scan, so that nothing falls in between.
             let watch = match uses_journal {
                 true => None,
-                false => match Watch::start(verbatim(self.mount())) {
+                false => match Watch::start(verbatim(self.mount()), self.volume.kind) {
                     Ok(watch) => Some(watch),
                     Err(error) => return End::Failed(explain(&error)),
                 },
@@ -241,10 +294,10 @@ impl Drive {
             return Err(end);
         }
         (context.notify)(Notice::Scanning(why));
-        let progress = Arc::new(Progress::until([&self.stop].into_iter().chain(&context.release).cloned().collect()));
+        let progress = Arc::new(Progress::until(context.until()));
         self.set_phase(Phase::Scanning(progress.clone()));
         let started = Instant::now();
-        let scanned = if uses_journal { scan_ntfs(&self.volume, &progress) } else { scan_folders(&self.volume, &progress) };
+        let scanned = if uses_journal { scan_ntfs(&self.volume, true, &progress) } else { scan_folders(&self.volume, &progress) };
         *lock(&self.rests_until) = Instant::now() + started.elapsed() * REST;
         if let Some(end) = context.interruption(Duration::ZERO) {
             return Err(end);
@@ -269,8 +322,10 @@ struct Inner {
     notify: Box<Notify>,
     drives: RwLock<Vec<Arc<Drive>>>,
     stop: Event,
-    /// Set by Windows when a drive appears or disappears.
+    /// Set when a drive appears or disappears, or is no longer followed.
     changed: Arc<Event>,
+    /// Set when a drive that was being examined has answered.
+    answered: Event,
 }
 
 /// Follows all drives until it is dropped.
@@ -288,6 +343,7 @@ impl Monitor {
             drives: RwLock::default(),
             stop: Event::new()?,
             changed: Arc::new(Event::new()?),
+            answered: Event::new()?,
         });
         let thread = std::thread::Builder::new().name("drives".into()).spawn({
             let inner = inner.clone();
@@ -308,7 +364,7 @@ impl Monitor {
         action(&Catalog { volumes: locks.iter().map(|lock| &**lock).collect() })
     }
 
-    /// Saves all indexes and ends all threads.
+    /// Saves all indexes and ends all threads, except those whose drives have stopped answering.
     pub fn stop(&mut self) {
         self.inner.stop.set();
         if let Some(thread) = self.thread.take() {
@@ -325,16 +381,21 @@ impl Drop for Monitor {
 
 struct Running {
     drive: Arc<Drive>,
-    thread: JoinHandle<Ended>,
+    /// Receives the reason when it is no longer followed.
+    ended: Receiver<Ended>,
+    /// The drive is gone, and only the thread is still there.
+    is_gone: bool,
 }
 
 #[derive(Default)]
 struct Found {
     /// All drives to follow, and when each was examined.
     known: Vec<(Volume, Instant)>,
+    /// Drives that have not answered yet.
+    examining: Vec<(Place, Receiver<Volume>)>,
     running: Vec<Running>,
     /// Drives that Windows has just wanted back, and when to look at them again.
-    avoided: Vec<(String, Instant)>,
+    avoided: Vec<(Volume, Instant)>,
 }
 
 impl Inner {
@@ -348,76 +409,127 @@ impl Inner {
                 self.end_missing(&mut found, &places);
                 self.examine(&mut found, places);
                 self.start_new(&mut found);
-                let drives = found.running.iter().map(|running| running.drive.clone()).collect();
+                let drives = found.running.iter().filter(|running| !running.is_gone).map(|running| running.drive.clone()).collect();
                 *self.drives.write().unwrap_or_else(PoisonError::into_inner) = drives;
             }
             let limit = settling.next().copied().unwrap_or(LOOK_AGAIN);
             let returns = found.avoided.iter().map(|(_, until)| until.saturating_duration_since(Instant::now())).min();
-            match wait(&[&self.stop, &self.changed], Some(returns.map_or(limit, |returns| returns.min(limit)))) {
+            let limit = returns.map_or(limit, |returns| returns.min(limit));
+            let events = [&self.stop, &*self.changed, &self.answered];
+            match wait(if found.examining.is_empty() { &events[..2] } else { &events }, Some(limit)) {
                 Ok(Some(0)) | Err(_) => break,
-                Ok(Some(_)) => {
+                Ok(Some(1)) => {
                     self.changed.reset();
                     settling = SETTLE.iter();
                 }
-                Ok(None) => {}
+                Ok(_) => {}
             }
         }
         drop(watch);
         found.running.iter().for_each(|running| running.drive.stop.set());
-        found.running.into_iter().for_each(|running| drop(running.thread.join()));
+        let until = Instant::now() + LAST_WAIT;
+        for running in &found.running {
+            let _ = running.ended.recv_timeout(until.saturating_duration_since(Instant::now()));
+        }
     }
 
+    /// Nobody waits here for a drive that is gone. Its thread can be stuck in Windows, which may go on
+    /// for minutes if the drive is broken.
     fn end_missing(&self, found: &mut Found, places: &[Place]) {
-        for running in std::mem::take(&mut found.running) {
+        for mut running in std::mem::take(&mut found.running) {
             let volume = &running.drive.volume;
             let is_there = places.iter().any(|place| place.id == volume.id && place.mounts.first() == volume.mounts.first());
-            if is_there && !running.thread.is_finished() {
-                found.running.push(running);
-                continue;
+            if !is_there {
+                running.is_gone = true;
+                running.drive.stop.set();
             }
-            running.drive.stop.set();
-            let ended = running.thread.join().unwrap_or(Ended::Missing);
-            if ended == Ended::Released {
-                found.avoided.push((running.drive.volume.id.clone(), Instant::now() + KEEP_AWAY));
-            }
-            if !is_there || ended == Ended::Missing {
+            let ended = match running.ended.try_recv() {
+                Ok(ended) => ended,
+                Err(TryRecvError::Disconnected) => Ended::Missing,
+                Err(TryRecvError::Empty) => {
+                    found.running.push(running);
+                    continue;
+                }
+            };
+            if running.is_gone || ended == Ended::Missing {
                 (self.notify)(running.drive.mount(), Notice::Gone);
+            } else if ended == Ended::Released {
+                found.avoided.push((running.drive.volume.clone(), Instant::now() + KEEP_AWAY));
             }
         }
-        // Once it is really gone, there is no reason to wait should it come back.
-        found.avoided.retain(|(id, until)| Instant::now() < *until && places.iter().any(|place| place.id == *id));
+        found.avoided.retain(|(volume, until)| {
+            let is_there = places.iter().any(|place| place.id == volume.id);
+            // There is no reason to wait should it come back.
+            if !is_there {
+                (self.notify)(volume.mount(), Notice::Gone);
+            }
+            is_there && Instant::now() < *until
+        });
     }
 
     /// Examining a drive can wake it up, so this happens only if it may bring something new.
-    fn examine(&self, found: &mut Found, places: Vec<Place>) {
+    /// Several drives are asked at the same time, because one can take seconds to wake up.
+    fn examine(self: &Arc<Self>, found: &mut Found, places: Vec<Place>) {
         let old = std::mem::take(&mut found.known);
+        let mut examining = std::mem::take(&mut found.examining);
         for place in places.into_iter().filter(|place| !place.mounts.is_empty()) {
-            let is_left_alone =
-                found.running.iter().any(|r| r.drive.volume.id == place.id) || found.avoided.iter().any(|(id, _)| *id == place.id);
+            let running = found.running.iter().map(|running| &running.drive.volume);
+            let is_left_alone = running.chain(found.avoided.iter().map(|(volume, _)| volume)).any(|volume| volume.id == place.id);
             let known = old.iter().find(|(volume, _)| volume.id == place.id && volume.mounts == place.mounts).filter(|(volume, at)| {
                 let interval = if matches!(place.kind, Kind::Removable | Kind::Optical) { LOOK_AGAIN } else { TRY_UNUSABLE };
                 is_left_alone || volume.details.is_err() && at.elapsed() < interval
             });
-            found.known.push(known.cloned().unwrap_or_else(|| (self.settings.drives.examine(place), Instant::now())));
+            if let Some(known) = known {
+                found.known.push(known.clone());
+            } else if let Some(at) = examining.iter().position(|(asked, _)| *asked == place) {
+                found.examining.push(examining.swap_remove(at));
+            } else {
+                let answer = self.ask(place.clone());
+                found.examining.push((place, answer));
+            }
         }
+        self.answered.reset();
+        let until = Instant::now() + A_MOMENT;
+        let Found { known, examining, .. } = found;
+        examining.retain(|(_, answer)| match answer.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(volume) => {
+                known.push((volume, Instant::now()));
+                false
+            }
+            Err(RecvTimeoutError::Timeout) => true,
+            // It has not worked, and the next look is another attempt.
+            Err(RecvTimeoutError::Disconnected) => false,
+        });
+    }
+
+    /// Examines a drive on a thread of its own.
+    fn ask(self: &Arc<Self>, place: Place) -> Receiver<Volume> {
+        let (report, answer) = channel();
+        let inner = self.clone();
+        // Without a thread there is no answer, just as if it had not worked.
+        let _ = std::thread::Builder::new().name("examining".into()).spawn(move || {
+            let _ = report.send(inner.settings.drives.examine(place));
+            inner.answered.set();
+        });
+        answer
     }
 
     fn start_new(self: &Arc<Self>, found: &mut Found) {
         for (volume, _) in &found.known {
             let is_running = found.running.iter().any(|running| running.drive.volume.id == volume.id);
-            let is_avoided = found.avoided.iter().any(|(id, _)| *id == volume.id);
+            let is_avoided = found.avoided.iter().any(|(avoided, _)| avoided.id == volume.id);
             if volume.details.is_err() || is_avoided || is_running {
                 continue;
             }
             let Ok(drive) = Drive::new(volume.clone()).map(Arc::new) else { continue };
             let (inner, followed) = (self.clone(), drive.clone());
+            let (report, ended) = channel();
             let work = move || {
-                let ended = followed.run(&inner.settings, &|notice| (inner.notify)(followed.mount(), notice));
+                let _ = report.send(followed.run(&inner.settings, &|notice| (inner.notify)(followed.mount(), notice)));
                 inner.changed.set();
-                ended
             };
             match std::thread::Builder::new().name(format!("drive {}", drive.mount())).spawn(work) {
-                Ok(thread) => found.running.push(Running { drive, thread }),
+                Ok(_) => found.running.push(Running { drive, ended, is_gone: false }),
                 Err(error) => (self.notify)(drive.mount(), Notice::Trouble(explain(&error))),
             }
         }
@@ -429,9 +541,10 @@ impl Inner {
 mod tests {
     use std::fs;
     use std::path::Path;
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
     use rustyseek_core::{Options, Query, name, time::FixedZone};
-    use rustyseek_win::{Details, Device};
+    use rustyseek_win::Device;
 
     use super::*;
 
@@ -441,6 +554,14 @@ mod tests {
         places: Arc<Mutex<Vec<Place>>>,
         /// The drives that were examined, in this order.
         examined: Arc<Mutex<Vec<String>>>,
+        /// Drives that claim to have a change journal, although their file table cannot be read.
+        with_journal: Arc<Mutex<Vec<String>>>,
+        /// The serial number of whatever is in the drives, which is also part of the label unless there
+        /// is another one.
+        serial: Arc<AtomicU32>,
+        label: Arc<Mutex<Option<String>>>,
+        /// While this is locked, the drives "hanging" and "silent" do not answer.
+        hangs: Arc<Mutex<()>>,
     }
 
     impl Drives for Folders {
@@ -450,7 +571,12 @@ mod tests {
 
         fn examine(&self, place: Place) -> Volume {
             lock(&self.examined).push(place.id.clone());
-            let details = Details { label: "Test".into(), file_system: "exFAT".into(), size: 0, free: 0 };
+            if place.id == "silent" {
+                drop(lock(&self.hangs));
+            }
+            let serial = self.serial.load(Relaxed);
+            let label = lock(&self.label).clone().unwrap_or_else(|| format!("Card {serial}"));
+            let details = Details { label, file_system: "exFAT".into(), serial, ..Details::default() };
             let is_there = Path::new(&place.mounts[0]).is_dir();
             Volume {
                 id: place.id,
@@ -459,6 +585,13 @@ mod tests {
                 device: Device::default(),
                 details: if is_there { Ok(details) } else { Err("the drive is not ready".into()) },
             }
+        }
+
+        fn has_journal(&self, volume: &Volume) -> bool {
+            if volume.id == "hanging" {
+                drop(lock(&self.hangs));
+            }
+            lock(&self.with_journal).contains(&volume.id)
         }
     }
 
@@ -626,6 +759,120 @@ mod tests {
         assert_eq!(test.find("image"), [""; 0]);
     }
 
+    /// Windows gives every card in the same slot the same id.
+    #[test]
+    fn another_card_in_the_same_slot_is_not_mistaken_for_the_first() {
+        let test = Test::new("cards");
+        let [slot, one, two] = ["G", "one", "two"].map(|name| test.folder.join(name));
+        for (card, file) in [(&one, "first.raw"), (&two, "second.raw")] {
+            fs::create_dir(card).unwrap();
+            fs::write(card.join(file), b"1").unwrap();
+        }
+        let put_in = |card: &PathBuf| {
+            let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).args([&slot, card]).output().unwrap();
+            assert!(made.status.success());
+        };
+        put_in(&one);
+        test.drives.serial.store(1, Relaxed);
+        test.plug_in("slot", "G");
+        test.wait_for_notice("G: Current");
+        assert_eq!(test.find("raw disk:\"card 1\""), [r"G\first.raw"]);
+
+        // Before anybody looks, the second card is there.
+        fs::remove_dir(&slot).unwrap();
+        put_in(&two);
+        test.drives.serial.store(2, Relaxed);
+        fs::remove_dir_all(&one).unwrap();
+        test.wait_for_notice("G: Gone");
+        assert_eq!(test.wait_for_notice("G: Current"), ["G: Scanning", "G: Scanned", "G: Current"]);
+        assert_eq!(test.find("raw disk:\"card 2\""), [r"G\second.raw"]);
+        fs::remove_dir(&slot).unwrap();
+    }
+
+    /// Where there is a change journal, no scan at the next start would notice it.
+    #[test]
+    fn a_drive_that_was_given_another_label_is_found_by_it() {
+        let test = Test::new("label");
+        fs::create_dir(test.folder.join("D")).unwrap();
+        fs::write(test.folder.join(r"D\report.pdf"), b"1").unwrap();
+        let place = Place { id: "disk".into(), mounts: vec![test.mount("D")], kind: Kind::Fixed };
+        let volume = test.drives.examine(place);
+        let mut index = scan_folders(&volume, &Progress::default()).unwrap();
+        index.meta.label = "Backup".into();
+        let file = crate::file_for(&test.folder.join("saved"), "disk");
+        store::save(&index, &file).unwrap();
+
+        let (drive, stop) = (Drive::new(volume).unwrap(), Arc::new(Event::new().unwrap()));
+        drive.load(&Context {
+            stop: &stop,
+            release: None,
+            relabeled: None,
+            catch_up: &drive.catch_up,
+            file: Some(file),
+            is_detailed: false,
+            set_phase: &|_| {},
+            notify: &|_| {},
+        });
+        let find = |text: &str| {
+            let query = Query::parse(text, 0, &FixedZone(0));
+            drive.index().unwrap().read(|index| Catalog { volumes: vec![index] }.search(&query, &Options::default()).hits.len())
+        };
+        assert_eq!(["disk:backup report", "disk:\"card 0\" report"].map(find), [0, 1]);
+    }
+
+    #[test]
+    fn a_label_given_while_a_drive_is_followed_counts_at_once() {
+        let test = Test::new("relabeled");
+        fs::create_dir(test.folder.join("D")).unwrap();
+        fs::write(test.folder.join(r"D\report.pdf"), b"1").unwrap();
+        test.plug_in("disk", "D");
+        test.wait_for_notice("D: Current");
+        let is_found_by = |label: &str| !test.find(&format!("report disk:\"{label}\"")).is_empty();
+        assert!(is_found_by("card 0"));
+        *lock(&test.drives.label) = Some("Backup".into());
+        let drive = test.monitor.drives().remove(0);
+        drive.relabeled.set();
+        test.wait_for("the new label", || is_found_by("backup"));
+        assert!(!is_found_by("card 0"));
+
+        // The next scan does not bring back the old one.
+        test.unplug("disk");
+        test.wait_for_notice("D: Gone");
+        let stop = Arc::new(Event::new().unwrap());
+        let context = Context {
+            stop: &stop,
+            release: None,
+            relabeled: None,
+            catch_up: &drive.catch_up,
+            file: None,
+            is_detailed: false,
+            set_phase: &|_| {},
+            notify: &|_| {},
+        };
+        *lock(&drive.rests_until) = Instant::now();
+        assert!(drive.scan(false, "a test".into(), &context).is_ok());
+        assert_eq!(drive.index().unwrap().read(|index| index.meta.label.clone()), "Backup");
+        // Another medium has its own label.
+        test.drives.serial.store(1, Relaxed);
+        *lock(&test.drives.label) = Some("Other".into());
+        drive.renew_label(&test.drives);
+        assert_eq!(drive.index().unwrap().read(|index| index.meta.label.clone()), "Backup");
+    }
+
+    /// First everything on it has to be closed, and then it goes.
+    #[test]
+    fn a_drive_that_was_ejected_is_reported_as_gone() {
+        let test = Test::new("ejected");
+        let place = Place { id: "stick".into(), mounts: vec![test.mount("E")], kind: Kind::Removable };
+        let volume = test.drives.examine(place.clone());
+        let mut found = Found { avoided: vec![(volume, Instant::now() + KEEP_AWAY)], ..Found::default() };
+        test.monitor.inner.end_missing(&mut found, &[place]);
+        assert!(found.avoided.len() == 1 && lock(&test.notices).is_empty());
+        test.monitor.inner.end_missing(&mut found, &[]);
+        assert!(found.avoided.is_empty());
+        assert_eq!(*lock(&test.notices), ["E: Gone"]);
+    }
+
     /// Looking at a hard disk can wake it up.
     #[test]
     fn drives_are_left_alone() {
@@ -650,8 +897,17 @@ mod tests {
         let drive = test.monitor.drives().remove(0);
         let rest = Duration::from_millis(300);
         *lock(&drive.rests_until) = Instant::now() + rest;
-        let (started, stop) = (Instant::now(), Event::new().unwrap());
-        let context = Context { stop: &stop, release: None, file: None, is_detailed: false, set_phase: &|_| {}, notify: &|_| {} };
+        let (started, stop) = (Instant::now(), Arc::new(Event::new().unwrap()));
+        let context = Context {
+            stop: &stop,
+            release: None,
+            relabeled: None,
+            catch_up: &drive.catch_up,
+            file: None,
+            is_detailed: false,
+            set_phase: &|_| {},
+            notify: &|_| {},
+        };
         assert!(drive.scan(false, "a test".into(), &context).is_ok());
         assert!(started.elapsed() >= rest);
         // Somebody who wants it to end does not have to wait for that.
@@ -677,5 +933,52 @@ mod tests {
         let mounts: Vec<String> = test.monitor.drives().iter().map(|drive| drive.mount().to_string()).collect();
         assert_eq!(mounts, ["A", "B", "C"].map(|name| test.mount(name)));
         assert!(test.monitor.drives().iter().all(|drive| matches!(drive.phase(), Phase::Current)));
+    }
+
+    /// Windows can refuse to read a drive directly, although it is NTFS and has a change journal.
+    #[test]
+    fn a_drive_whose_file_table_cannot_be_read_is_followed_by_its_folders() {
+        let test = Test::new("table");
+        fs::create_dir(test.folder.join("E")).unwrap();
+        fs::write(test.folder.join(r"E\old"), b"1").unwrap();
+        lock(&test.drives.with_journal).push("disk".into());
+        test.plug_in("disk", "E");
+        let notices = test.wait_for_notice("E: Current");
+        // Another attempt could have worked.
+        assert_eq!(notices, ["E: Scanning", "E: Trouble", "E: Scanning", "E: Scanning", "E: Scanned", "E: Current"]);
+        fs::write(test.folder.join(r"E\new"), b"1").unwrap();
+        test.wait_for("the new file", || test.find("new") == [r"E\new"] && test.find("old") == [r"E\old"]);
+    }
+
+    #[test]
+    fn a_drive_that_does_not_answer_keeps_nobody_waiting() {
+        let mut test = Test::new("hanging");
+        ["E", "F", "G", "H"].iter().for_each(|name| fs::create_dir(test.folder.join(name)).unwrap());
+        let hangs = test.drives.hangs.clone();
+        let hanging = lock(&hangs);
+        test.plug_in("silent", "H");
+        test.plug_in("hanging", "G");
+        test.wait_for("the drive", || test.monitor.drives().len() == 1);
+        test.plug_in("disk", "E");
+        test.wait_for_notice("E: Current");
+        test.unplug("hanging");
+        test.plug_in("another", "F");
+        test.wait_for_notice("F: Current");
+        // It cannot be searched any more, but it is gone only once it has let go of everything.
+        assert_eq!(test.monitor.drives().len(), 2);
+        assert!(!lock(&test.notices).iter().any(|notice| notice == "G: Gone"));
+        drop(hanging);
+        // They do not wait for each other, so either can be the first.
+        let is_reported = |notice: &str| lock(&test.notices).iter().any(|other| other == notice);
+        test.wait_for("the end of one and the start of the other", || is_reported("G: Gone") && is_reported("H: Current"));
+
+        // The program can end all the same.
+        let _hanging = lock(&hangs);
+        test.plug_in("hanging", "G");
+        test.wait_for("the drive", || test.monitor.drives().len() == 4);
+        let started = Instant::now();
+        test.monitor.stop();
+        assert!(started.elapsed() < LAST_WAIT * 2);
+        assert_eq!(fs::read_dir(test.folder.join("saved")).unwrap().count(), 3);
     }
 }

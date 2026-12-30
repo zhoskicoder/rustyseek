@@ -2,7 +2,7 @@
 //! old volume it can be in many pieces.
 
 use crate::boot::{BOOT_SIZE, Boot};
-use crate::record::{ATTRIBUTE_LIST, Attribute, DATA, Record, parse_attribute_list};
+use crate::record::{ATTRIBUTE_LIST, Attribute, DATA, Record};
 use crate::{Error, ReadAt};
 
 /// A contiguous piece of the MFT.
@@ -10,8 +10,9 @@ use crate::{Error, ReadAt};
 struct Piece {
     /// Position within the MFT, in bytes.
     at: u64,
-    /// Position on the volume, in bytes.
-    disk: u64,
+    /// Position on the volume, in bytes. `None` for a hole: NTFS can give back the space of records
+    /// that are not in use.
+    disk: Option<u64>,
     length: u64,
 }
 
@@ -21,9 +22,6 @@ pub struct Mft {
     /// Bytes that contain records; the rest of the allocation has never been used.
     pub size: u64,
 }
-
-/// Attribute lists are at most 256 KB.
-const MAX_LIST: u64 = 256 << 10;
 
 impl Mft {
     pub fn locate(volume: &impl ReadAt) -> Result<Self, Error> {
@@ -60,32 +58,19 @@ impl Mft {
         if mft.record_count() > u64::from(u32::MAX) {
             return Err(Error::Unsupported("more than four billion file records"));
         }
+        // Or else a few records could stand for as many files as the volume has room for.
+        let mut places: Vec<_> = mft.pieces.iter().filter_map(|piece| Some((piece.disk?, piece.length))).collect();
+        places.sort_unstable();
+        if places.windows(2).any(|pair| pair[0].0 + pair[0].1 > pair[1].0) {
+            return Err(Error::Damaged("the MFT overlaps itself"));
+        }
         Ok(mft)
     }
 
     /// Follows the attribute list to the records that describe further pieces.
     fn add_remaining(&mut self, volume: &impl ReadAt, list: &Attribute) -> Result<(), Error> {
-        let contents = match list.extents() {
-            None => list.value().ok_or(Error::Damaged("unreadable attribute list"))?.to_vec(),
-            Some(extents) if extents.size <= MAX_LIST => {
-                let mut contents = Vec::new();
-                for run in extents.runs()? {
-                    let start = run.start.ok_or(Error::Damaged("the MFT has a hole"))?;
-                    let (disk, length) = self.on_disk(start, run.clusters)?;
-                    if contents.len() as u64 + length > MAX_LIST + self.boot.cluster_size {
-                        return Err(Error::Damaged("the attribute list is too long"));
-                    }
-                    let from = contents.len();
-                    contents.resize(from + length as usize, 0);
-                    volume.read_exact_at(disk, &mut contents[from..])?;
-                }
-                contents.truncate(extents.size as usize);
-                contents
-            }
-            Some(_) => return Err(Error::Damaged("the attribute list is too long")),
-        };
-        let mut parts: Vec<_> =
-            parse_attribute_list(&contents)?.into_iter().filter(|e| e.kind == DATA && !e.named && e.record.number != 0).collect();
+        let list = list.list(|run, most| self.boot.read(volume, run, most))?;
+        let mut parts: Vec<_> = list.into_iter().filter(|e| e.kind == DATA && !e.named && e.record.number != 0).collect();
         parts.sort_by_key(|e| e.first_cluster);
         for part in parts {
             // Each of these records lies in a piece that is already known.
@@ -105,6 +90,7 @@ impl Mft {
 
     /// Appends the pieces described by one part of the MFT's data attribute.
     fn add(&mut self, attribute: &Attribute) -> Result<(), Error> {
+        const TOO_LARGE: Error = Error::Damaged("the MFT is larger than the volume");
         let extents = attribute.extents().ok_or(Error::Damaged("the MFT does not describe itself"))?;
         let mut at = self.pieces.last().map_or(0, |p| p.at + p.length);
         if extents.first_cluster.checked_mul(self.boot.cluster_size) != Some(at) {
@@ -114,23 +100,24 @@ impl Mft {
             self.size = extents.initialized.min(extents.size) / self.boot.record_size as u64 * self.boot.record_size as u64;
         }
         for run in extents.runs()? {
-            let (disk, length) = self.on_disk(run.start.ok_or(Error::Damaged("the MFT has a hole"))?, run.clusters)?;
-            self.pieces.push(Piece { at, disk, length });
-            at = at
-                .checked_add(length)
-                .filter(|end| *end <= self.boot.volume_size)
-                .ok_or(Error::Damaged("the MFT is larger than the volume"))?;
+            let (disk, length) = match run.start {
+                Some(_) => self.boot.place(run).map(|(disk, length)| (Some(disk), length))?,
+                None => (None, run.clusters.checked_mul(self.boot.cluster_size).ok_or(TOO_LARGE)?),
+            };
+            match self.pieces.last_mut() {
+                // It can be one piece although it is described in two parts.
+                Some(last) if last.disk.map(|disk| disk + last.length) == disk => last.length += length,
+                _ => self.pieces.push(Piece { at, disk, length }),
+            }
+            at = at.checked_add(length).filter(|end| *end <= self.boot.volume_size).ok_or(TOO_LARGE)?;
         }
         Ok(())
     }
 
-    fn on_disk(&self, cluster: u64, clusters: u64) -> Result<(u64, u64), Error> {
-        let start = cluster.checked_mul(self.boot.cluster_size);
-        let length = clusters.checked_mul(self.boot.cluster_size);
-        start
-            .zip(length)
-            .filter(|(start, length)| start.checked_add(*length).is_some_and(|end| end <= self.boot.volume_size))
-            .ok_or(Error::Damaged("the MFT lies outside the volume"))
+    /// Whether everything is still where it was in `earlier`. The table can have grown since then.
+    pub fn continues(&self, earlier: &Self) -> bool {
+        let is_same = |(old, new): (&Piece, &Piece)| (old.at, old.disk) == (new.at, new.disk) && old.length <= new.length;
+        earlier.pieces.len() <= self.pieces.len() && earlier.pieces.iter().zip(&self.pieces).all(is_same)
     }
 
     pub fn record_count(&self) -> u64 {
@@ -150,7 +137,10 @@ impl Mft {
             let within = at - piece.at;
             let length = (piece.length - within).min(buffer.len() as u64) as usize;
             let (now, later) = buffer.split_at_mut(length);
-            volume.read_exact_at(piece.disk + within, now)?;
+            match piece.disk {
+                Some(disk) => volume.read_exact_at(disk + within, now)?,
+                None => now.fill(0),
+            }
             at += length as u64;
             buffer = later;
         }
@@ -161,7 +151,8 @@ impl Mft {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::image::{ImageWriter, Layout, RecordWriter};
+    use crate::image::{ImageWriter, Layout, RecordWriter, boot_sector};
+    use crate::runs::Run;
     use std::io::Cursor;
 
     fn image(layout: Layout, records: u64) -> Vec<u8> {
@@ -211,6 +202,56 @@ mod tests {
         let at = Boot::parse(&volume).unwrap().mft as usize;
         volume[at..at + 4].copy_from_slice(b"BAAD");
         check(&volume, 256, 1);
+    }
+
+    /// A volume of 1,000 clusters whose table is described by these runs.
+    fn described(runs: &[Run]) -> Vec<u8> {
+        let clusters: u64 = runs.iter().map(|run| run.clusters).sum();
+        let mut first = RecordWriter::new(1024, 0, 1, true, false, None);
+        first.non_resident(DATA, 0, clusters * 4096, runs);
+        let mut volume = boot_sector(512, 4096, 1024, 1_000 * 4096, 10, 2);
+        volume.resize(1_000 * 4096, 0);
+        volume[10 * 4096..][..1024].copy_from_slice(&first.finish());
+        volume
+    }
+
+    fn run(start: impl Into<Option<u64>>, clusters: u64) -> Run {
+        Run { start: start.into(), clusters }
+    }
+
+    #[test]
+    fn holes_hold_no_records() {
+        let mut volume = described(&[run(10, 2), run(None, 3), run(40, 1)]);
+        volume[40 * 4096..][..4].copy_from_slice(b"last");
+        let mft = Mft::locate(&volume).unwrap();
+        assert_eq!((mft.record_count(), mft.piece_count()), (24, 3));
+        let mut table = vec![1; mft.size as usize];
+        mft.read(&volume, 0, &mut table).unwrap();
+        assert_eq!(&table[..4], b"FILE");
+        assert!(table[2 * 4096..5 * 4096].iter().all(|byte| *byte == 0));
+        assert_eq!(&table[5 * 4096..][..4], b"last");
+    }
+
+    #[test]
+    fn a_table_that_stays_where_it_is_can_grow() {
+        let at = |runs: &[Run]| Mft::locate(&described(runs)).unwrap();
+        let before = at(&[run(10, 4), run(50, 6)]);
+        assert!(before.continues(&before));
+        // The same place, described in another way.
+        assert!(at(&[run(10, 1), run(11, 3), run(50, 2), run(52, 4)]).continues(&before));
+        assert!(at(&[run(10, 4), run(50, 9)]).continues(&before));
+        assert!(at(&[run(10, 4), run(50, 6), run(30, 1)]).continues(&before));
+        for moved in [&[run(10, 4), run(60, 6)][..], &[run(10, 4), run(50, 5)], &[run(10, 5), run(50, 6)], &[run(10, 4), run(None, 6)]] {
+            assert!(!at(moved).continues(&before), "{moved:?}");
+        }
+    }
+
+    #[test]
+    fn a_table_cannot_overlap_itself() {
+        for runs in [&[run(10, 4), run(10, 4)][..], &[run(10, 4), run(50, 6), run(13, 2)], &[run(10, 4), run(50, 6), run(49, 2)]] {
+            assert!(matches!(Mft::locate(&described(runs)), Err(Error::Damaged(_))), "{runs:?}");
+        }
+        assert!(Mft::locate(&described(&[run(10, 4), run(990, 20)])).is_err());
     }
 
     #[test]

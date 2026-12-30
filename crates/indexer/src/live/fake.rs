@@ -12,12 +12,15 @@ use rustyseek_ntfs::image::{ImageWriter, Layout, RecordWriter, file_name, list_e
 use rustyseek_ntfs::journal::{Change, reason};
 use rustyseek_ntfs::record::{ATTRIBUTE_LIST, DATA, FILE_NAME, Reference, STANDARD_INFORMATION};
 use rustyseek_ntfs::runs::Run;
+use rustyseek_win::Links;
 
 use super::Happened;
 use crate::mft::{EXTEND_RECORD, ROOT_RECORD, Records};
 
 const RECORDS: u32 = 700;
 const FIRST: u32 = 24;
+/// With so many further records, the list of them has no room in the record of the file.
+const LONG_LIST: usize = 3;
 /// 14 November 2023, 22:13:20 UTC.
 const START: u64 = 116_444_736_000_000_000 + 1_700_000_000 * 10_000_000;
 
@@ -45,6 +48,13 @@ pub struct Volume {
     limbo: u32,
     pub journal: Vec<Change>,
     clock: u64,
+    /// Lists of parts that have outgrown their record, as they are on the disk. Each has a cluster
+    /// with the number of its file, and what used to be there stays until something is written over it.
+    on_disk: BTreeMap<u32, Vec<u8>>,
+    /// Whether these lists are written now and then, and not at once.
+    pub is_lazy: bool,
+    /// Whether Windows gives away the names of such files.
+    tells_links: bool,
 }
 
 impl Volume {
@@ -68,6 +78,9 @@ impl Volume {
             limbo: FIRST,
             journal: Vec::new(),
             clock: START,
+            on_disk: BTreeMap::new(),
+            is_lazy: false,
+            tells_links: seed % 5 < 2,
         };
         this.files.insert(FIRST, folder(EXTEND_RECORD, "$Deleted"));
         this.sequences.insert(FIRST, 1);
@@ -266,9 +279,19 @@ impl Volume {
         }
     }
 
-    /// Everybody closes everything.
+    /// Everybody closes everything, and all of it is written to the disk.
     pub fn settle(&mut self) {
         self.files.values_mut().for_each(|file| file.recorded = file.modified);
+        self.write_lists();
+    }
+
+    /// The disk catches up with everything that has happened so far.
+    pub fn write_lists(&mut self) {
+        let has_list = |(number, file): (&u32, &File)| (file.parts.len() >= LONG_LIST).then_some(*number);
+        for number in self.files.iter().filter_map(has_list).collect::<Vec<_>>() {
+            let list = self.attribute_list(number);
+            self.on_disk.entry(number).or_insert_with(|| vec![0; 4096])[..list.len()].copy_from_slice(&list);
+        }
     }
 
     /// Lets something happen.
@@ -295,6 +318,9 @@ impl Volume {
         if is_crowded {
             self.delete_folder();
         }
+        if !self.is_lazy || self.random.below(20) == 0 {
+            self.write_lists();
+        }
     }
 
     fn raw_record(&self, number: u32) -> Option<Vec<u8>> {
@@ -305,6 +331,9 @@ impl Volume {
             let (parent, name) = &file.names[1 + file.parts.iter().position(|part| *part == number).unwrap()];
             let mut record = RecordWriter::new(size, number, sequence, true, false, Some(self.reference(*base)));
             record.resident(FILE_NAME, None, &file_name(self.reference(*parent), name, 1));
+            if file.parts.last() == Some(&number) && Self::has_no_room_for_contents(file) {
+                write_contents(&mut record, file);
+            }
             return Some(record.finish());
         }
         let file = self.files.get(&number)?;
@@ -312,7 +341,7 @@ impl Volume {
         record.resident(STANDARD_INFORMATION, None, &standard_information(file.recorded, file.attributes, file.security));
         if !file.parts.is_empty() {
             let list = self.attribute_list(number);
-            if file.parts.len() < 3 {
+            if file.parts.len() < LONG_LIST {
                 record.resident(ATTRIBUTE_LIST, None, &list);
             } else {
                 record.non_resident(ATTRIBUTE_LIST, 0, list.len() as u64, &[Run { start: Some(number.into()), clusters: 1 }]);
@@ -320,17 +349,25 @@ impl Volume {
         }
         let (parent, name) = &file.names[0];
         record.resident(FILE_NAME, None, &file_name(self.reference(*parent), name, 3));
-        if !file.is_dir {
-            record.non_resident(DATA, 0, file.size, &[Run { start: Some(9), clusters: file.size.div_ceil(4096).max(1) }]);
+        if !file.is_dir && !Self::has_no_room_for_contents(file) {
+            write_contents(&mut record, file);
         }
         Some(record.finish())
     }
 
+    /// Where the contents of a file are then goes into the record of its last name.
+    fn has_no_room_for_contents(file: &File) -> bool {
+        file.parts.len() >= LONG_LIST && file.security.is_multiple_of(2)
+    }
+
     fn attribute_list(&self, number: u32) -> Vec<u8> {
         let mut list = list_entry(FILE_NAME, 0, number.into(), self.sequences[&number]);
-        for part in &self.files[&number].parts {
+        let file = &self.files[&number];
+        for part in &file.parts {
             list.extend(list_entry(FILE_NAME, 0, (*part).into(), self.sequences[part]));
         }
+        let place = file.parts.last().filter(|_| Self::has_no_room_for_contents(file)).unwrap_or(&number);
+        list.extend(list_entry(DATA, 0, (*place).into(), self.sequences[place]));
         list
     }
 
@@ -369,6 +406,10 @@ impl Volume {
         lines.sort();
         lines
     }
+}
+
+fn write_contents(record: &mut RecordWriter, file: &File) {
+    record.non_resident(DATA, 0, file.size, &[Run { start: Some(9), clusters: file.size.div_ceil(4096).max(1) }]);
 }
 
 /// Reads a volume that others keep changing.
@@ -416,15 +457,11 @@ impl Records for Live<'_> {
         Ok(self.volume.borrow().raw_record(number))
     }
 
-    fn clusters(&mut self, start: u64, count: u64) -> Result<Vec<u8>, Error> {
+    fn clusters(&mut self, run: Run, most: usize) -> Result<Vec<u8>, Error> {
         self.disturb()?;
-        assert_eq!(count, 1);
-        let volume = self.volume.borrow();
-        let number = start as u32;
-        let is_there = volume.files.get(&number).is_some_and(|file| !file.parts.is_empty());
-        let mut list = if is_there { volume.attribute_list(number) } else { Vec::new() };
-        list.resize(4096, 0);
-        Ok(list)
+        assert!(most <= 4096);
+        let number = run.start.unwrap() as u32;
+        Ok(self.volume.borrow().on_disk.get(&number).cloned().unwrap_or_else(|| vec![0; 4096]))
     }
 
     fn folder_date(&mut self, folder: Reference) -> Result<Option<u64>, Error> {
@@ -439,6 +476,17 @@ impl Records for Live<'_> {
             file.recorded = file.modified;
             file.modified
         }))
+    }
+
+    fn links(&mut self, file: Reference) -> Option<Links> {
+        self.disturb().ok()?;
+        let volume = self.volume.borrow();
+        let number = file.number as u32;
+        if !volume.tells_links || volume.sequences.get(&number) != Some(&file.sequence) {
+            return None;
+        }
+        let name = |(folder, name): &(u32, String)| (volume.reference(*folder).to_raw(), name.encode_utf16().collect());
+        volume.files.get(&number).map(|file| Links { size: file.size, names: file.names.iter().map(name).collect() })
     }
 }
 

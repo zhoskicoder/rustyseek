@@ -5,32 +5,22 @@ use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::ptr::null_mut;
 
-use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, LocalFree};
+use windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS;
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
-    SDDL_REVISION_1, SE_FILE_OBJECT,
+    ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, SECURITY_ATTRIBUTES};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, READ_CONTROL,
 };
 
+use crate::identity::{Local, descriptor};
 use crate::{check, from_wide, wide};
 
 /// Full access for SYSTEM and Administrators, inherited by everything inside, and nothing
 /// inherited from above.
 const PRIVATE: &str = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
-
-/// Memory that Windows allocated for a result.
-struct Local(*mut std::ffi::c_void);
-
-impl Drop for Local {
-    fn drop(&mut self) {
-        // SAFETY: the pointer was returned by a call that documents LocalFree as its release
-        // function, and it is released only here.
-        unsafe { LocalFree(self.0) };
-    }
-}
 
 /// Creates a folder that only SYSTEM and Administrators can open. The index inside lists every
 /// file on the PC, including those the signed-in user has no permission to see.
@@ -40,12 +30,7 @@ impl Drop for Local {
 /// it has exactly the expected owner and permissions.
 pub fn create_private_dir(path: &Path) -> io::Result<()> {
     let name = wide(path.to_str().ok_or(io::ErrorKind::InvalidInput)?);
-    let mut descriptor = null_mut();
-    // SAFETY: the text is null-terminated, `descriptor` is writable, and the size may be null.
-    check(unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(wide(PRIVATE).as_ptr(), SDDL_REVISION_1, &mut descriptor, null_mut())
-    })?;
-    let descriptor = Local(descriptor);
+    let descriptor = from_text(PRIVATE)?;
     let attributes =
         SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: descriptor.0, bInheritHandle: 0 };
     // SAFETY: the path is null-terminated and the descriptor outlives the call.
@@ -55,6 +40,11 @@ pub fn create_private_dir(path: &Path) -> io::Result<()> {
         return Err(error);
     }
 
+    check_private_dir(path)
+}
+
+/// Fails unless a folder has exactly the owner and permissions that [`create_private_dir`] gives it.
+pub fn check_private_dir(path: &Path) -> io::Result<()> {
     let folder =
         OpenOptions::new().access_mode(READ_CONTROL).custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
     let metadata = folder.metadata()?;
@@ -71,20 +61,25 @@ pub fn create_private_dir(path: &Path) -> io::Result<()> {
 /// Owner and access list of an open file or folder in the security descriptor language.
 fn permissions(object: &std::fs::File) -> io::Result<String> {
     const PARTS: u32 = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    to_text(&descriptor(object.as_raw_handle(), SE_FILE_OBJECT, PARTS)?, PARTS)
+}
+
+/// Reads a security descriptor from its text form.
+pub(crate) fn from_text(text: &str) -> io::Result<Local> {
     let mut descriptor = null_mut();
-    // SAFETY: the handle is open with READ_CONTROL and `descriptor` is writable. The pointers into
-    // the descriptor are not wanted and may be null.
-    let status = unsafe {
-        GetSecurityInfo(object.as_raw_handle(), SE_FILE_OBJECT, PARTS, null_mut(), null_mut(), null_mut(), null_mut(), &mut descriptor)
-    };
-    if status != 0 {
-        return Err(io::Error::from_raw_os_error(status as i32));
-    }
-    let descriptor = Local(descriptor);
+    // SAFETY: the text is null-terminated, `descriptor` is writable, and the size may be null.
+    check(unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(wide(text).as_ptr(), SDDL_REVISION_1, &mut descriptor, null_mut())
+    })?;
+    Ok(Local(descriptor))
+}
+
+/// Writes parts of a security descriptor as text.
+pub(crate) fn to_text(descriptor: &Local, parts: u32) -> io::Result<String> {
     let mut text = null_mut();
     let mut length = 0;
     // SAFETY: the descriptor is valid and both results are writable.
-    check(unsafe { ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor.0, SDDL_REVISION_1, PARTS, &mut text, &mut length) })?;
+    check(unsafe { ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor.0, SDDL_REVISION_1, parts, &mut text, &mut length) })?;
     let text = Local(text.cast());
     // SAFETY: the call above returned a string of `length` characters, released only when `text`
     // is dropped at the end of this function.

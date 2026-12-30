@@ -1,0 +1,29 @@
+[package]
+name = "rustyseek-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "The RustySeek search window"
+
+[[bin]]
+name = "rustyseek"
+path = "src/main.rs"
+
+[dependencies]
+rustyseek-core.workspace = true
+rustyseek-gui.workspace = true
+rustyseek-win.workspace = true
+rustyseek-wire.workspace = true
+
+[dev-dependencies]
+rustyseek-gui = { workspace = true, features = ["testing"] }
+rustyseek-service.workspace = true
+
+[build-dependencies]
+rustyseek-resources.workspace = true
+
+[lints]
+workspace = true

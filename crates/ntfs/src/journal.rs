@@ -14,6 +14,10 @@ pub mod reason {
     pub const DATA_OVERWRITE: u32 = 0x1;
     pub const DATA_EXTEND: u32 = 0x2;
     pub const DATA_TRUNCATION: u32 = 0x4;
+    /// Writing to an alternate stream also changes the date of the file.
+    pub const STREAM_OVERWRITE: u32 = 0x10;
+    pub const STREAM_EXTEND: u32 = 0x20;
+    pub const STREAM_TRUNCATION: u32 = 0x40;
     pub const FILE_CREATE: u32 = 0x100;
     pub const FILE_DELETE: u32 = 0x200;
     pub const SECURITY_CHANGE: u32 = 0x800;
@@ -23,12 +27,23 @@ pub mod reason {
     pub const BASIC_INFO_CHANGE: u32 = 0x8000;
     pub const HARD_LINK_CHANGE: u32 = 0x1_0000;
     pub const REPARSE_POINT_CHANGE: u32 = 0x10_0000;
+    /// An alternate stream was added, removed or renamed.
+    pub const STREAM_CHANGE: u32 = 0x20_0000;
 
     /// Changes to the list of names in a folder.
     pub const NAMES: u32 = FILE_CREATE | FILE_DELETE | RENAME_OLD_NAME | RENAME_NEW_NAME | HARD_LINK_CHANGE;
     /// Everything that can affect the index.
-    pub const RELEVANT: u32 =
-        NAMES | DATA_OVERWRITE | DATA_EXTEND | DATA_TRUNCATION | SECURITY_CHANGE | BASIC_INFO_CHANGE | REPARSE_POINT_CHANGE;
+    pub const RELEVANT: u32 = NAMES
+        | DATA_OVERWRITE
+        | DATA_EXTEND
+        | DATA_TRUNCATION
+        | STREAM_OVERWRITE
+        | STREAM_EXTEND
+        | STREAM_TRUNCATION
+        | STREAM_CHANGE
+        | SECURITY_CHANGE
+        | BASIC_INFO_CHANGE
+        | REPARSE_POINT_CHANGE;
 }
 
 /// One line of the journal.

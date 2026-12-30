@@ -14,7 +14,7 @@ use std::ops::Range;
 
 use rayon::prelude::*;
 
-use crate::index::make_room;
+use crate::index::{make_room, wake};
 use crate::name::SEPARATOR;
 
 const BLOCK: usize = 32;
@@ -100,6 +100,10 @@ impl SkipMap {
     /// Prepares for this many more entries.
     pub fn make_room(&mut self, entries: usize) {
         make_room(&mut self.words, entries.div_ceil(SLAB) * ROWS);
+    }
+
+    pub fn wake(&self) {
+        wake(&self.words);
     }
 
     pub fn heap_bytes(&self) -> usize {

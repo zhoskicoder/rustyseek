@@ -1,0 +1,59 @@
+[package]
+name = "rustyseek-gui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Safe wrappers around the window, drawing and shell functions of Windows"
+
+[features]
+# A window that is never shown, for tests of programs that use this crate. See `testing`.
+testing = []
+
+[dependencies]
+# Only named because the code that `implement` writes mentions it.
+windows-core = "0.62.2"
+windows-numerics = "0.3.1"
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Environment",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+# For a clipboard and a taskbar of their own.
+windows = { version = "0.62.2", features = ["Win32_System_StationsAndDesktops"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+# The `windows` crate marks every call as unsafe, even drawing a line. So a block here may hold several
+# calls that are safe for the same reason, which it has to state.
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

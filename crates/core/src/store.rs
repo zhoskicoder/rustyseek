@@ -6,7 +6,9 @@
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use bytemuck::Pod;
 
@@ -14,9 +16,16 @@ use crate::index::{Journal, Sizes, Source, Table, Unreadable, VolumeIndex, Volum
 
 const MAGIC: &[u8; 8] = b"RUSTSEEK";
 /// Increase whenever the layout changes; older files are then rebuilt instead of misread.
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const MAX_HEADER: usize = 256 << 20;
 const COLUMNS: usize = 10;
+
+/// What Windows says about a file that another program is using.
+const IN_USE: [i32; 2] = [32, 33];
+/// It says this if that program keeps a file from being replaced, but also if that is forbidden.
+const DENIED: i32 = 5;
+/// How long to wait for such a program. Saving a large index takes about a second.
+const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 10 });
 
 #[derive(Debug)]
 pub enum LoadError {
@@ -48,15 +57,32 @@ impl From<io::Error> for LoadError {
     }
 }
 
+/// Repeats something that fails because another program is using the file at the moment.
+fn patiently<T>(errors: &[i32], action: impl Fn() -> io::Result<T>) -> io::Result<T> {
+    let started = Instant::now();
+    loop {
+        match action() {
+            Err(error) if error.raw_os_error().is_some_and(|code| errors.contains(&code)) && started.elapsed() < PATIENCE => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Writes the index next to `path` and then moves it into place, so that the old file stays if the
 /// program is interrupted. Returns the size in bytes.
 ///
 /// This does not wait until the disk has everything, which can take many seconds while it is busy.
 /// Should the power fail before that, the checksums tell, and the drive has to be scanned again.
+///
+/// Several programs can save the same drive. They take turns, and the last one wins.
 pub fn save(index: &VolumeIndex, path: &Path) -> io::Result<u64> {
     let temporary = path.with_extension("tmp");
-    let write = || -> io::Result<u64> {
-        let mut file = File::create(&temporary)?;
+    // Others may read, rename or delete the file, but nobody else may write until it is in place.
+    const SHARED: u32 = 1 | 4;
+    let mut file = patiently(&IN_USE, || File::options().write(true).create(true).truncate(true).share_mode(SHARED).open(&temporary))?;
+    let mut write = || -> io::Result<u64> {
         let t = &index.table;
         let columns: [&[u8]; COLUMNS] = [
             &t.names,
@@ -91,7 +117,7 @@ pub fn save(index: &VolumeIndex, path: &Path) -> io::Result<u64> {
         }
         Ok(20 + header.len() as u64 + columns.iter().map(|c| c.len() as u64).sum::<u64>())
     };
-    let written = write().and_then(|bytes| fs::rename(&temporary, path).map(|()| bytes));
+    let written = write().and_then(|bytes| patiently(&[&IN_USE[..], &[DENIED]].concat(), || fs::rename(&temporary, path)).map(|()| bytes));
     if written.is_err() {
         let _ = fs::remove_file(&temporary);
     }
@@ -99,7 +125,7 @@ pub fn save(index: &VolumeIndex, path: &Path) -> io::Result<u64> {
 }
 
 pub fn load(path: &Path) -> Result<VolumeIndex, LoadError> {
-    let mut file = File::open(path)?;
+    let mut file = patiently(&IN_USE, || File::open(path))?;
     let file_size = file.metadata()?.len();
     let mut fixed = [0; 20];
     file.read_exact(&mut fixed).map_err(|_| LoadError::NotAnIndex)?;
@@ -169,6 +195,7 @@ fn write_meta(out: &mut Vec<u8>, meta: &VolumeMeta) {
     text(out, &meta.mount);
     text(out, &meta.label);
     text(out, &meta.file_system);
+    out.extend(meta.serial.to_le_bytes());
     out.push(match meta.source {
         Source::Mft => 0,
         Source::Folders => 1,
@@ -193,6 +220,7 @@ fn read_meta(fields: &mut Fields) -> Result<VolumeMeta, LoadError> {
         mount: fields.text()?,
         label: fields.text()?,
         file_system: fields.text()?,
+        serial: fields.u32()?,
         source: match fields.take(1)?[0] {
             0 => Source::Mft,
             _ => Source::Folders,
@@ -243,6 +271,7 @@ impl<'a> Fields<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index::flag;
     use crate::synth::{self, Random};
 
     struct Folder(std::path::PathBuf);
@@ -264,6 +293,7 @@ mod tests {
     fn sample() -> VolumeIndex {
         let mut index = synth::volume(5_000, 42);
         index.meta.label = "Диск".into();
+        index.meta.serial = 0xCAFE_1234;
         index.meta.journal = Some(Journal { id: 77, next_usn: 123_456 });
         index.meta.unreadable = vec![
             Unreadable { path: r"S:\x".into(), reason: "access denied".into(), record: None },
@@ -317,13 +347,15 @@ mod tests {
     fn inconsistent_tables_are_rejected_even_with_valid_checksums() {
         let folder = Folder::new("inconsistent");
         let path = folder.0.join("s.rsk");
-        let breakages: [fn(&mut VolumeIndex); 7] = [
+        let breakages: [fn(&mut VolumeIndex); 8] = [
             |i| i.table.parent[9] = u32::MAX,
             |i| i.table.name_start[9] = 0,
             |i| i.table.names[0] = b'x',
             |i| i.table.dir_entry[1] = 5_000_000,
             |i| i.table.size.small.truncate(3),
             |i| i.table.record.truncate(3),
+            // Files in a folder that has been deleted.
+            |i| i.table.flags[i.table.dir_entry[1] as usize] |= flag::GONE,
             |i| {
                 // Two folders inside each other.
                 let (a, b) = (i.table.dir_entry[1] as usize, i.table.dir_entry[2] as usize);
@@ -352,5 +384,28 @@ mod tests {
         bytes[8] = 200;
         fs::write(&path, bytes).unwrap();
         assert!(matches!(load(&path), Err(LoadError::OtherVersion(200))));
+    }
+
+    /// `rsk watch` can be saving a drive while `rsk index` does the same and `rsk search` loads it.
+    #[test]
+    fn several_programs_can_use_one_file() {
+        let folder = Folder::new("together");
+        let path = folder.0.join("s.rsk");
+        let indexes = [synth::volume(60_000, 1), synth::volume(50_000, 2), synth::volume(3_000, 3)];
+        save(&indexes[0], &path).unwrap();
+        let sizes: Vec<usize> = indexes.iter().map(VolumeIndex::len).collect();
+        std::thread::scope(|scope| {
+            for index in &indexes {
+                scope.spawn(|| {
+                    for round in 0..25 {
+                        save(index, &path).unwrap_or_else(|error| panic!("round {round}: {error}"));
+                    }
+                });
+            }
+            for _ in 0..2 {
+                scope.spawn(|| (0..60).for_each(|_| assert!(sizes.contains(&load(&path).unwrap().len()))));
+            }
+        });
+        assert_eq!(fs::read_dir(&folder.0).unwrap().count(), 1);
     }
 }

@@ -1,0 +1,12 @@
+[package]
+name = "rustyseek-wire"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "What the RustySeek window and service say to each other"
+
+[lints]
+workspace = true

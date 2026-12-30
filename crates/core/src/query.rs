@@ -4,25 +4,35 @@
 //! annual report            names containing both words, in any order
 //! "annual report"          names containing the exact phrase
 //! docs\rep                 names starting with "rep" in a folder whose name ends with "docs"
-//! ext:pdf,docx  size:>100mb  disk:D  modified:today
+//! C:\Program Files\Ink     the same from the drive on; up to the last slash it may contain spaces
+//! *.pdf   img_????.jpg     names that look exactly like this; * is any text, ? one character
+//! ext:pdf,docx  kind:picture  size:>100mb  disk:D  modified:today
+//! !draft  !ext:tmp         without these
 //! ```
 //!
 //! A filter that cannot be understood, perhaps because it is still being typed, is ignored and
 //! explained in [`Query::notes`].
 
-use crate::name;
+use std::ops::Range;
+
 use crate::time::{DateTime, Zone, is_valid_date};
+use crate::{name, pattern};
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Query {
     /// Lower-case words that must all occur in the name.
     pub words: Vec<Vec<u8>>,
+    /// Lower-case [patterns](pattern), each of which must fit the whole name.
+    pub patterns: Vec<Vec<u8>>,
     pub paths: Vec<PathPattern>,
     pub filters: Filters,
+    /// What must not be the case. None of these is empty.
+    pub excluded: Vec<Query>,
     pub notes: Vec<String>,
 }
 
-/// `folders[0]\folders[1]\...\name_start`, all in lower case.
+/// `folders[0]\folders[1]\...\name_start`, all in lower case. Parts with placeholders must fit the
+/// whole name.
 #[derive(Debug, PartialEq, Eq)]
 pub struct PathPattern {
     pub folders: Vec<Vec<u8>>,
@@ -35,6 +45,8 @@ pub struct PathPattern {
 pub struct Filters {
     /// Accepted extensions in lower case without the dot. Empty accepts all.
     pub extensions: Vec<Vec<u8>>,
+    /// Accepted kinds. Empty accepts all.
+    pub kinds: Vec<Kind>,
     /// Smallest and largest size in bytes.
     pub size: Option<(u64, u64)>,
     /// Earliest and latest modification time in seconds since 1970.
@@ -43,57 +55,170 @@ pub struct Filters {
     pub disks: Vec<Vec<u8>>,
 }
 
+/// What `kind:` can ask for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Folder,
+    File,
+    /// Files with one of these extensions.
+    Extension(&'static [&'static str]),
+}
+
+const PICTURES: Kind = Kind::Extension(&[
+    "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "avif", "bmp", "tif", "tiff", "svg", "ico", "psd", "raw", "dng", "cr2", "cr3",
+    "nef", "arw", "orf", "rw2",
+]);
+const VIDEOS: Kind =
+    Kind::Extension(&["mp4", "mkv", "mov", "avi", "webm", "wmv", "m4v", "mpg", "mpeg", "flv", "3gp", "mts", "m2ts", "vob", "ogv"]);
+const MUSIC: Kind = Kind::Extension(&["mp3", "flac", "m4a", "wav", "ogg", "opus", "aac", "wma", "aif", "aiff", "mid", "midi"]);
+const DOCUMENTS: Kind = Kind::Extension(&[
+    "pdf", "doc", "docx", "docm", "odt", "rtf", "txt", "md", "xls", "xlsx", "xlsm", "ods", "csv", "ppt", "pptx", "odp", "epub", "djvu",
+    "tex",
+]);
+const ARCHIVES: Kind = Kind::Extension(&["zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "zst", "cab", "iso"]);
+const PROGRAMS: Kind = Kind::Extension(&["exe", "lnk", "msi", "msix", "appx", "bat", "cmd", "ps1"]);
+
+/// A beginning is enough if it leaves no doubt.
+const KINDS: &[(&str, Kind)] = &[
+    ("folders", Kind::Folder),
+    ("files", Kind::File),
+    ("pictures", PICTURES),
+    ("photos", PICTURES),
+    ("images", PICTURES),
+    ("videos", VIDEOS),
+    ("movies", VIDEOS),
+    ("music", MUSIC),
+    ("audio", MUSIC),
+    ("documents", DOCUMENTS),
+    ("archives", ARCHIVES),
+    ("programs", PROGRAMS),
+    ("apps", PROGRAMS),
+];
+
+fn parse_kind(text: &str) -> Option<Kind> {
+    let text = text.to_lowercase();
+    let mut meant = KINDS.iter().filter(|(name, _)| !text.is_empty() && name.starts_with(&text)).map(|(_, kind)| *kind);
+    let first = meant.next()?;
+    meant.all(|other| other == first).then_some(first)
+}
+
+/// Every file is checked against every condition, so a pasted page of text would take long.
+const MOST_CONDITIONS: usize = 32;
+
 impl Query {
     pub fn parse(text: &str, now: i64, zone: &dyn Zone) -> Self {
         let mut query = Self::default();
-        for token in tokens(text) {
-            let filter = (!token.quoted).then(|| token.text.split_once(':')).flatten();
-            match filter.map(|(key, value)| (key.to_ascii_lowercase(), value)) {
-                Some((key, value)) if key == "ext" => {
-                    let wanted = value.split(',').map(|e| name::folded(e.trim_start_matches('.'))).filter(|e| !e.is_empty());
-                    let before = query.filters.extensions.len();
-                    query.filters.extensions.extend(wanted);
-                    if query.filters.extensions.len() == before {
-                        query.notes.push("ext: needs an extension, for example ext:pdf".into());
-                    }
-                }
-                Some((key, value)) if key == "size" => match parse_size_range(value) {
-                    Some((min, max)) => {
-                        let (low, high) = query.filters.size.unwrap_or((0, u64::MAX));
-                        query.filters.size = Some((low.max(min), high.min(max)));
-                    }
-                    None => query.notes.push("size: needs an amount, for example size:>100mb or size:1mb..5mb".into()),
-                },
-                Some((key, value)) if key == "disk" => {
-                    let wanted: Vec<_> =
-                        value.split(',').map(|d| name::folded(d.trim_end_matches(['\\', ':']))).filter(|d| !d.is_empty()).collect();
-                    if wanted.is_empty() {
-                        query.notes.push("disk: needs a drive letter or label, for example disk:D".into());
-                    }
-                    query.filters.disks.extend(wanted);
-                }
-                Some((key, value)) if key == "modified" => match parse_period(value, now, zone) {
-                    Some((from, to)) => {
-                        let clamp = |t: i64| t.clamp(0, u32::MAX as i64) as u32;
-                        let (low, high) = query.filters.modified.unwrap_or((0, u32::MAX));
-                        // `to` is the first second after the period. An empty intersection stays empty.
-                        query.filters.modified = Some((low.max(clamp(from)), high.min(clamp(to - 1))));
-                    }
-                    None => query.notes.push(
-                        "modified: needs a period, for example modified:today, modified:7d, modified:2024-05 or modified:>2024-01-31"
-                            .into(),
-                    ),
-                },
-                _ if token.text.contains(['\\', '/']) => query.paths.push(PathPattern::parse(&token.text)),
-                _ => query.words.push(name::folded(&token.text)),
+        let mut tokens = tokens(text);
+        remove_repeated(&mut tokens, |one, other| (&one.text, one.quoted, one.excluded) == (&other.text, other.quoted, other.excluded));
+        if tokens.len() > MOST_CONDITIONS {
+            tokens.truncate(MOST_CONDITIONS);
+            query.notes.push(format!("only the first {MOST_CONDITIONS} words count"));
+        }
+        for token in tokens {
+            if !token.excluded {
+                query.add(&token.text, token.quoted, now, zone);
+                continue;
+            }
+            let mut excluded = Self::default();
+            excluded.add(&token.text, token.quoted, now, zone);
+            query.notes.append(&mut excluded.notes);
+            // Without a condition it would exclude everything.
+            if !excluded.is_empty() {
+                query.excluded.push(excluded);
             }
         }
+        // The same thing twice means nothing more, but would be checked twice.
+        remove_repeated(&mut query.words, PartialEq::eq);
+        remove_repeated(&mut query.patterns, PartialEq::eq);
+        remove_repeated(&mut query.paths, PartialEq::eq);
+        remove_repeated(&mut query.excluded, PartialEq::eq);
         query
+    }
+
+    /// Adds a condition. A quoted one is never a filter.
+    fn add(&mut self, text: &str, quoted: bool, now: i64, zone: &dyn Zone) {
+        let filter = (!quoted).then(|| text.split_once(':')).flatten();
+        match filter.map(|(key, value)| (key.to_ascii_lowercase(), value)) {
+            Some((key, value)) if key == "ext" => {
+                let wanted = value.split(',').map(|e| name::folded(e.trim_start_matches('.'))).filter(|e| !e.is_empty());
+                let before = self.filters.extensions.len();
+                self.filters.extensions.extend(wanted);
+                if self.filters.extensions.len() == before {
+                    self.notes.push("ext: needs an extension, for example ext:pdf".into());
+                }
+            }
+            Some((key, value)) if key == "size" => match parse_size_range(value) {
+                Some((min, max)) => {
+                    let (low, high) = self.filters.size.unwrap_or((0, u64::MAX));
+                    self.filters.size = Some((low.max(min), high.min(max)));
+                }
+                None => self.notes.push("size: needs an amount, for example size:>100mb or size:1mb..5mb".into()),
+            },
+            Some((key, value)) if key == "disk" => {
+                let wanted: Vec<_> =
+                    value.split(',').map(|d| name::folded(d.trim_end_matches(['\\', ':']))).filter(|d| !d.is_empty()).collect();
+                if wanted.is_empty() {
+                    self.notes.push("disk: needs a drive letter or label, for example disk:D".into());
+                }
+                self.filters.disks.extend(wanted);
+            }
+            Some((key, value)) if key == "modified" => match parse_period(value, now, zone) {
+                Some((from, to)) => {
+                    let clamp = |t: i64| t.clamp(0, u32::MAX as i64) as u32;
+                    let (low, high) = self.filters.modified.unwrap_or((0, u32::MAX));
+                    // `to` is the first second after the period. An empty intersection stays empty.
+                    self.filters.modified = Some((low.max(clamp(from)), high.min(clamp(to - 1))));
+                }
+                None => self.notes.push(
+                    "modified: needs a period, for example modified:today, modified:7d, modified:2024-05 or modified:>2024-01-31".into(),
+                ),
+            },
+            Some((key, value)) if key == "kind" => {
+                for name in value.split(',').filter(|name| !name.is_empty() || value.is_empty()) {
+                    match parse_kind(name) {
+                        Some(kind) => self.filters.kinds.push(kind),
+                        None => self.notes.push(
+                            "kind: can be folder, file, picture, video, music, document, archive or program, for example kind:folder"
+                                .into(),
+                        ),
+                    }
+                }
+            }
+            // No name contains a colon, so this can only mean a drive.
+            Some((key, value)) if key.len() == 1 && key.as_bytes()[0].is_ascii_alphabetic() && !value.starts_with(['\\', '/']) => {
+                self.filters.disks.push(key.into_bytes());
+                if !value.is_empty() {
+                    self.add(value, true, now, zone);
+                }
+            }
+            _ if text.contains(['\\', '/']) => self.paths.push(PathPattern::parse(text)),
+            // Every name fits a star alone, which is how `*.pdf` begins.
+            _ if !text.is_empty() && text.bytes().all(|byte| byte == b'*') => {}
+            _ if pattern::has_placeholders(text.as_bytes()) => self.patterns.push(name::folded(text)),
+            _ => self.words.push(name::folded(text)),
+        }
+    }
+
+    /// Whether there is anything besides words, patterns and paths, even if it was not understood.
+    pub fn has_filters(&self) -> bool {
+        self.filters != Filters::default() || !self.excluded.is_empty() || !self.notes.is_empty()
     }
 
     /// Whether every entry matches.
     pub fn is_empty(&self) -> bool {
-        self.words.is_empty() && self.paths.is_empty() && self.filters == Filters::default()
+        let Self { words, patterns, paths, filters, excluded, notes: _ } = self;
+        words.is_empty() && patterns.is_empty() && paths.is_empty() && *filters == Filters::default() && excluded.is_empty()
+    }
+}
+
+fn remove_repeated<T>(all: &mut Vec<T>, is_same: impl Fn(&T, &T) -> bool) {
+    let mut at = 0;
+    while at < all.len() {
+        if all[..at].iter().any(|other| is_same(other, &all[at])) {
+            all.remove(at);
+        } else {
+            at += 1;
+        }
     }
 }
 
@@ -107,27 +232,78 @@ impl PathPattern {
     }
 }
 
+/// Where the filters in a text are, in bytes, and what they are about: `ext`, `size`, `disk`, `modified`
+/// or `kind`. Those that exclude something are left out.
+pub fn filters_in(text: &str) -> Vec<(Range<usize>, &'static str)> {
+    const KEYS: [&str; 5] = ["ext", "size", "disk", "modified", "kind"];
+    let of = |token: Token| {
+        let (key, value) = token.text.split_once(':')?;
+        let is_drive = key.len() == 1 && key.as_bytes()[0].is_ascii_alphabetic() && !value.starts_with(['\\', '/']);
+        let known = KEYS.into_iter().find(|known| known.eq_ignore_ascii_case(key)).or(is_drive.then_some("disk"))?;
+        (!token.quoted && !token.excluded).then_some((token.place, known))
+    };
+    tokens(text).into_iter().filter_map(of).collect()
+}
+
 struct Token {
     text: String,
     /// Began with a quotation mark, so it is never a filter.
     quoted: bool,
+    /// Began with an exclamation mark.
+    excluded: bool,
+    /// Where it was, in bytes.
+    place: Range<usize>,
+}
+
+impl Token {
+    /// Begins with a drive, as in `C:\Program`.
+    fn is_whole_path(&self) -> bool {
+        let start = self.text.as_bytes();
+        !self.quoted
+            && !self.excluded
+            && start.len() > 2
+            && start[0].is_ascii_alphabetic()
+            && start[1] == b':'
+            && b"\\/".contains(&start[2])
+    }
+}
+
+/// Whether a path that was pasted without quotation marks goes on after a space, as in
+/// `C:\Program Files\Ink`. After its last slash, words are words again: `C:\Users report` means that they are
+/// anywhere in the name, and the words of a pasted name still find it.
+fn continues_path(rest: &str) -> bool {
+    // No name contains a colon or a quotation mark, but every filter contains one of them.
+    let is_name = |word: &&str| !word.starts_with('!') && !word.contains([':', '"']);
+    rest.split_whitespace().take_while(is_name).any(|word| word.contains(['\\', '/']))
 }
 
 fn tokens(text: &str) -> Vec<Token> {
     let mut all = Vec::new();
     let mut current: Option<Token> = None;
     let mut in_quotes = false;
-    for c in text.chars() {
+    for (at, c) in text.char_indices() {
+        let new = |quoted, excluded| Token { text: String::new(), quoted, excluded, place: at..at };
         match c {
             '"' => {
                 in_quotes = !in_quotes;
-                current.get_or_insert(Token { text: String::new(), quoted: true });
+                let token = current.get_or_insert(new(true, false));
+                token.quoted |= token.excluded && token.text.is_empty();
             }
-            c if c.is_whitespace() && !in_quotes => all.extend(current.take()),
-            c => current.get_or_insert(Token { text: String::new(), quoted: false }).text.push(c),
+            c if c.is_whitespace() && !in_quotes => match &mut current {
+                Some(token) if token.is_whole_path() && continues_path(&text[at..]) => token.text.push(c),
+                _ => all.extend(current.take()),
+            },
+            // It separates the names in the index, and there is none in a name.
+            '\0' => {}
+            '!' if current.is_none() => current = Some(new(false, true)),
+            c => current.get_or_insert(new(false, false)).text.push(c),
+        }
+        if let Some(token) = &mut current {
+            token.place.end = at + c.len_utf8();
         }
     }
     all.extend(current);
+    // Nothing has been typed yet after a quotation or exclamation mark.
     all.retain(|t| !t.text.is_empty());
     all
 }
@@ -145,12 +321,22 @@ const UNITS: &[(&str, u64)] = &[
     ("b", 1),
 ];
 
+/// Takes the commas out of a number such as `1,234,567`. In `1,5` and `0,125`, the comma can only be
+/// what other languages write instead of a point.
+fn without_thousands(number: &str) -> String {
+    let mut groups = number.split('.').next().unwrap_or(number).split(',');
+    let first = groups.next().unwrap_or("");
+    let is_thousands = (1..=3).contains(&first.len()) && !first.starts_with('0') && groups.all(|group| group.len() == 3);
+    if is_thousands { number.replace(',', "") } else { number.into() }
+}
+
 /// Returns the amount in bytes and the size of the last digit typed, so that `size:5mb` can mean
 /// "5 MB when rounded down" rather than one exact byte count.
 fn parse_size(text: &str) -> Option<(u64, u64)> {
     let text = text.trim().to_ascii_lowercase();
     let (number, unit) = UNITS.iter().find_map(|(suffix, unit)| Some((text.strip_suffix(suffix)?, *unit))).unwrap_or((&text, 1));
-    let (whole, fraction) = number.split_once(['.', ',']).unwrap_or((number, ""));
+    let number = without_thousands(number);
+    let (whole, fraction) = number.split_once(['.', ',']).unwrap_or((&number, ""));
     if whole.is_empty() || !whole.bytes().chain(fraction.bytes()).all(|b| b.is_ascii_digit()) || fraction.len() > 6 {
         return None;
     }
@@ -270,6 +456,18 @@ mod tests {
         ZONE.to_utc(DateTime { hour: 14, minute: 30, ..DateTime::midnight(2026, 12, 26) })
     }
 
+    #[test]
+    fn filters_can_be_found_in_the_text() {
+        let found = |text: &'static str| filters_in(text).into_iter().map(|(place, key)| (&text[place], key)).collect::<Vec<_>>();
+        assert_eq!(found("größe SIZE:>1mb report d:"), [("SIZE:>1mb", "size"), ("d:", "disk")]);
+        assert_eq!(
+            found(r#"modified:today disk:"my drive"  kind:pic"#),
+            [("modified:today", "modified"), (r#"disk:"my drive""#, "disk"), ("kind:pic", "kind")]
+        );
+        assert!(found(r#""size:1" !ext:tmp c:\size:\x report a!size:2"#).is_empty());
+        assert_eq!(found("ext:"), [("ext:", "ext")]);
+    }
+
     fn parse(text: &str) -> Query {
         Query::parse(text, now(), &ZONE)
     }
@@ -280,6 +478,48 @@ mod tests {
 
     fn words(q: &Query) -> Vec<&str> {
         q.words.iter().map(|w| std::str::from_utf8(w).unwrap()).collect()
+    }
+
+    #[test]
+    fn whole_paths_may_contain_spaces() {
+        let path = |folders: &[&str], start: &str| PathPattern {
+            folders: folders.iter().map(|folder| folder.as_bytes().to_vec()).collect(),
+            name_start: start.into(),
+            whole_first: false,
+        };
+        let whole = || path(&["c:", "program files", "ink well"], "ink.exe");
+        for text in
+            [r"C:\Program Files\Ink Well\Ink.exe", r#""C:\Program Files\Ink Well\Ink.exe""#, "  c:/program files/ink well/ink.exe  "]
+        {
+            assert_eq!(parse(text), Query { paths: vec![whole()], ..Query::default() }, "{text}");
+        }
+        let query = parse(r"size:>1mb C:\Program Files (x86)\ ext:dll !old");
+        assert_eq!(query.paths, [path(&["c:", "program files (x86)"], "")]);
+        assert!(
+            query.filters.size.is_some() && query.filters.extensions == [b"dll"] && query.excluded.len() == 1 && query.words.is_empty()
+        );
+        // After the last slash there are words. Other paths end at a space.
+        for (text, folders, start, words) in [
+            (r"C:\Users report", &["c:"][..], "users", &["report"][..]),
+            (r"c:\windows\ notepad exe", &["c:", "windows"], "", &["notepad", "exe"]),
+            (r"C:\My Docs\Annual report 2026.docx", &["c:", "my docs"], "annual", &["report", "2026.docx"]),
+            (r"docs\rep ort\x", &["docs"], "rep", &[]),
+        ] {
+            let query = parse(text);
+            assert_eq!((&query.paths[0], self::words(&query)), (&path(folders, start), words.to_vec()), "{text}");
+        }
+        assert_eq!(filters_in(r"C:\Program Files\ ext:dll"), [(18..25, "ext")]);
+    }
+
+    #[test]
+    fn repeated_conditions_count_once() {
+        let query = parse(r#"rep !x a*b Rep docs\rep !x "rep" docs\rep a*b !y"#);
+        assert_eq!((query.words.len(), query.patterns.len(), query.paths.len(), query.excluded.len()), (1, 1, 1, 2));
+        assert_eq!(parse(&"!zq ".repeat(490)), parse("!zq"));
+        // A page of text is not checked word for word.
+        let many = |count: usize| parse(&(0..count).map(|i| format!("w{i} ")).collect::<String>());
+        assert_eq!((many(32).words.len(), many(32).notes.len()), (32, 0));
+        assert_eq!((many(900).words, many(900).notes), (many(32).words, vec!["only the first 32 words count".to_owned()]));
     }
 
     #[test]
@@ -317,6 +557,19 @@ mod tests {
             assert_eq!(size(incomplete), None, "{incomplete}");
             assert_eq!(parse(incomplete).notes.len(), 1, "{incomplete}");
         }
+    }
+
+    /// As in `-n 1,000`, and in the numbers that the program prints.
+    #[test]
+    fn a_comma_before_three_digits_separates_thousands() {
+        let size = |text: &str| parse(text).filters.size;
+        assert_eq!(size("size:>1,5mb"), size("size:>1.5mb"));
+        assert_eq!(size("size:>1,000kb"), size("size:>1000kb"));
+        assert_eq!(size("size:1,234,567"), size("size:1234567"));
+        assert_eq!(size("size:>1,000.5kb"), size("size:>1000.5kb"));
+        assert_eq!(size("size:>0,125gb"), size("size:>128mb"));
+        assert_eq!(size("size:>1,0000kb"), size("size:>1kb"));
+        assert_eq!((size("size:>1,000,00kb"), size("size:>,000kb")), (None, None));
     }
 
     #[test]
@@ -371,6 +624,51 @@ mod tests {
     }
 
     #[test]
+    fn a_drive_can_be_named_like_in_windows() {
+        assert_eq!(parse("C: d:").filters.disks, [b"c".to_vec(), b"d".to_vec()]);
+        let q = parse("D:Annual");
+        assert_eq!((words(&q), &q.filters.disks[..]), (vec!["annual"], &[b"d".to_vec()][..]));
+        assert_eq!(words(&parse("\"d:\"")), ["d:"]);
+    }
+
+    #[test]
+    fn patterns() {
+        let q = parse("*.PDF  img_??.jpg annual");
+        assert_eq!((words(&q), &q.patterns[..]), (vec!["annual"], &[b"*.pdf".to_vec(), b"img_??.jpg".to_vec()][..]));
+        assert_eq!(parse("\"annual *.pdf\"").patterns, [b"annual *.pdf".to_vec()]);
+        assert_eq!(parse(r"docs\*.pdf").paths[0].name_start, b"*.pdf");
+        // What leaves out nothing need not be checked, and cannot be excluded.
+        assert!(parse("*").is_empty() && parse("**").is_empty() && parse("!*").is_empty() && !parse("?").is_empty());
+        assert_eq!(parse("* report"), parse("report"));
+    }
+
+    #[test]
+    fn kind_filter() {
+        let kinds = |text: &str| parse(text).filters.kinds;
+        assert_eq!(kinds("kind:folder"), [Kind::Folder]);
+        assert_eq!(kinds("kind:Fi"), [Kind::File]);
+        assert_eq!(kinds("kind:photo,vid,"), [PICTURES, VIDEOS]);
+        for unclear in ["kind:", "kind:f", "kind:p", "kind:folders2", "kind:д", "kind:,"] {
+            assert_eq!(kinds(unclear), [], "{unclear}");
+            assert!(!parse(unclear).notes.is_empty() || unclear == "kind:,", "{unclear}");
+        }
+        let Kind::Extension(all) = DOCUMENTS else { panic!() };
+        assert!(all.iter().all(|extension| *extension == extension.to_lowercase()));
+    }
+
+    #[test]
+    fn exclusions() {
+        let q = parse("report !draft !\"Old Version\" !ext:tmp !size: ! !\"\"");
+        assert_eq!(words(&q), ["report"]);
+        assert_eq!(q.excluded.iter().flat_map(words).collect::<Vec<_>>(), ["draft", "old version"]);
+        assert_eq!((q.excluded.len(), q.excluded[2].filters.extensions.len(), q.notes.len()), (3, 1, 1));
+        // An exclamation mark can be part of a name.
+        assert_eq!(words(&parse("wow! \"!important\"")), ["wow!", "!important"]);
+        assert_eq!(words(&parse("!\"ext:tmp\"").excluded[0]), ["ext:tmp"]);
+        assert!(parse("!").is_empty() && !parse("!a").is_empty());
+    }
+
+    #[test]
     fn no_input_panics() {
         let mut random = crate::synth::Random::new(1);
         let pieces = [
@@ -378,6 +676,11 @@ mod tests {
             "size:",
             "modified:",
             "disk:",
+            "kind:",
+            "c:",
+            "!",
+            "*",
+            "?",
             ">",
             "<",
             "=",

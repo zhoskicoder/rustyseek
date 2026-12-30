@@ -8,11 +8,16 @@
 //! [`crate::edit`] changes an index in place: new rows are added at the end, and rows of deleted
 //! files stay behind, empty, until the index is compacted.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::hint::black_box;
+
+use rayon::prelude::*;
 
 use crate::edit::Tracker;
 use crate::name::{self, SEPARATOR};
+use crate::plain::PlainNames;
 use crate::skip::SkipMap;
+use crate::visible::new_version;
 
 pub type EntryId = u32;
 pub type DirId = u32;
@@ -65,6 +70,9 @@ pub struct VolumeMeta {
     pub mount: String,
     pub label: String,
     pub file_system: String,
+    /// Given to the medium when it was formatted, or 0 if that is unknown. The `id` can be that of the
+    /// slot of a card reader, whatever card is in it.
+    pub serial: u32,
     pub source: Source,
     /// Seconds since 1970, taken just before scanning began.
     pub scanned_at: i64,
@@ -83,12 +91,19 @@ impl VolumeMeta {
             mount: mount.into(),
             label: String::new(),
             file_system: file_system.into(),
+            serial: 0,
             source,
             scanned_at,
             current_at: scanned_at,
             journal: None,
             unreadable: Vec::new(),
         }
+    }
+
+    /// Whether this can be the medium with that serial number and file system. Not everybody reports a
+    /// serial number.
+    pub fn is_of(&self, serial: u32, file_system: &str) -> bool {
+        self.file_system == file_system && (self.serial == serial || self.serial == 0 || serial == 0)
     }
 }
 
@@ -98,17 +113,23 @@ pub(crate) struct Place {
     pub hidden: bool,
     /// How far results from here move down the list.
     pub penalty: u8,
+    /// Folders between here and the drive, or the folder that belongs to a user.
     pub depth: u8,
 }
 
 impl Place {
+    /// The depth in `C:\Users`. What is in the folder of a user is as near as if it were on a drive of its
+    /// own.
+    const USERS: u8 = u8::MAX;
+
     /// The place inside a folder that is itself at `self`.
     pub fn inside(self, flags: u8, folded_name: &[u8]) -> Self {
-        Self {
-            hidden: self.hidden || flags & flag::HIDDEN != 0,
-            penalty: self.penalty.max(folder_penalty(folded_name)),
-            depth: self.depth.saturating_add(1),
-        }
+        let depth = match self.depth {
+            0 if folded_name == b"users" => Self::USERS,
+            Self::USERS => 0,
+            depth => (depth + 1).min(Self::USERS - 1),
+        };
+        Self { hidden: self.hidden || flags & flag::HIDDEN != 0, penalty: self.penalty.max(folder_penalty(folded_name)), depth }
     }
 }
 
@@ -181,11 +202,44 @@ pub(crate) struct Table {
     pub dir_security: Vec<u32>,
 }
 
+/// Folders to which something has happened lately. Whoever remembers how many there had been the last time
+/// can find out which ones are new.
+#[derive(Clone, Debug, Default)]
+pub struct Lately {
+    count: u64,
+    last: VecDeque<DirId>,
+}
+
+impl Lately {
+    /// Older ones are forgotten.
+    const MOST: usize = 4096;
+
+    pub(crate) fn push(&mut self, folder: DirId) {
+        if self.last.len() == Self::MOST {
+            self.last.pop_front();
+        }
+        self.last.push_back(folder);
+        self.count += 1;
+    }
+
+    /// How many there have been so far.
+    pub fn count(&self) -> u64 {
+        self.count
+    }
+
+    /// Those that came after the first `count`. `None` if some of them have been forgotten.
+    pub fn since(&self, count: u64) -> Option<Vec<DirId>> {
+        let new = usize::try_from(self.count.checked_sub(count)?).ok()?;
+        Some(self.last.iter().skip(self.last.len().checked_sub(new)?).copied().collect())
+    }
+}
+
 #[derive(Clone)]
 pub struct VolumeIndex {
     pub meta: VolumeMeta,
     pub(crate) table: Table,
     pub(crate) skip: SkipMap,
+    pub(crate) plain: PlainNames,
     pub(crate) places: Vec<Place>,
     /// The mount point in lower case without the final backslash: `c:`.
     pub(crate) root_name: Vec<u8>,
@@ -194,6 +248,18 @@ pub struct VolumeIndex {
     pub(crate) gone_dirs: usize,
     /// Present while the index follows changes.
     pub(crate) tracker: Option<Tracker>,
+    pub(crate) folders_version: u64,
+    pub(crate) rows_version: u64,
+    pub(crate) moved: Lately,
+    pub(crate) doubted: Lately,
+}
+
+/// See [`VolumeIndex::wake`].
+pub(crate) fn wake<T: Copy + Sync>(all: &[T]) {
+    /// Pages for one thread at a time.
+    const PART: usize = 64;
+    let page = 4096 / size_of::<T>();
+    all.par_chunks(PART * page).for_each(|part| part.iter().step_by(page).for_each(|one| _ = black_box(*one)));
 }
 
 impl VolumeIndex {
@@ -204,9 +270,33 @@ impl VolumeIndex {
         let is_gone = |flags: &&u8| **flags & flag::GONE != 0;
         let gone = table.flags.iter().filter(is_gone).count();
         let gone_dirs = table.flags.iter().filter(is_gone).filter(|flags| **flags & flag::DIR != 0).count();
+        // Later on, the rows of such files would be moved to a folder that is not there any more.
+        let is_lost = |(flags, parent): (&u8, &DirId)| {
+            *flags & flag::GONE == 0 && table.flags[table.dir_entry[*parent as usize] as usize] & flag::GONE != 0
+        };
+        if gone_dirs > 0 && table.flags.iter().zip(&table.parent).any(is_lost) {
+            return Err("files are in a folder that has been deleted");
+        }
         let root_name = name::folded(meta.mount.trim_end_matches('\\'));
         let skip = SkipMap::new(&table.names, &table.name_start);
-        let mut this = Self { meta, table, skip, places: Vec::new(), root_name, gone, gone_dirs, tracker: None };
+        let plain = PlainNames::new(&table.names, &table.name_start);
+        let (folders_version, rows_version) = (new_version(), new_version());
+        let (moved, doubted) = Default::default();
+        let mut this = Self {
+            meta,
+            table,
+            skip,
+            plain,
+            places: Vec::new(),
+            root_name,
+            gone,
+            gone_dirs,
+            tracker: None,
+            folders_version,
+            rows_version,
+            moved,
+            doubted,
+        };
         this.places = this.derive_places()?;
         Ok(this)
     }
@@ -230,12 +320,42 @@ impl VolumeIndex {
         self.table.flags.len()
     }
 
+    /// All directory numbers, including those of deleted folders. Every [`DirId`] is below this.
+    pub fn dir_rows(&self) -> usize {
+        self.table.dir_entry.len()
+    }
+
+    /// Changes whenever somebody may have to be shown more or less than before, because a folder has
+    /// been moved or has other permissions, or folders have other numbers. New folders do not count.
+    /// No two indexes ever have the same.
+    pub fn folders_version(&self) -> u64 {
+        self.folders_version
+    }
+
+    /// Changes whenever entries get other numbers. No two indexes ever have the same.
+    pub fn rows_version(&self) -> u64 {
+        self.rows_version
+    }
+
+    /// Folders that have got another path, or in which everything has been looked at again. Begins anew with
+    /// each [`rows_version`](Self::rows_version), like the numbers of the folders.
+    pub fn moved(&self) -> &Lately {
+        &self.moved
+    }
+
+    /// Folders that may have got other permissions, on drives where the index does not know them. Begins anew
+    /// like [`moved`](Self::moved).
+    pub fn doubted(&self) -> &Lately {
+        &self.doubted
+    }
+
     /// Every file and folder except the root folder.
     pub fn entries(&self) -> impl Iterator<Item = EntryId> + '_ {
         (1..self.rows() as EntryId).filter(|entry| !self.is_gone(*entry))
     }
 
-    pub(crate) fn is_gone(&self, entry: EntryId) -> bool {
+    /// Whether an entry has been removed. Its number stays unused until the index is compacted.
+    pub fn is_gone(&self, entry: EntryId) -> bool {
         self.flags(entry) & flag::GONE != 0
     }
 
@@ -255,21 +375,14 @@ impl VolumeIndex {
         self.table.folded_name(entry)
     }
 
+    /// The name in lower case and without accents.
+    pub(crate) fn plain_name(&self, entry: EntryId) -> &[u8] {
+        self.plain.get(entry).unwrap_or_else(|| self.folded_name(entry))
+    }
+
     /// Whether the character at this position of the name table is a capital on disk.
     pub(crate) fn is_capital(&self, position: usize) -> bool {
         self.table.capitals[position / 64] >> (position % 64) & 1 != 0
-    }
-
-    /// The entry whose name covers `position` in the name table, searching forward from `from`.
-    pub(crate) fn entry_at(&self, position: usize, from: usize) -> usize {
-        let starts = &self.table.name_start;
-        let (mut low, mut step) = (from, 1);
-        while low + step < starts.len() && starts[low + step] as usize <= position {
-            low += step;
-            step *= 2;
-        }
-        let high = (low + step).min(starts.len());
-        low + starts[low..high].partition_point(|start| *start as usize <= position) - 1
     }
 
     pub fn flags(&self, entry: EntryId) -> u8 {
@@ -349,10 +462,20 @@ impl VolumeIndex {
 
     /// The full path as WTF-8, suitable for [`name::to_utf16`].
     pub fn path(&self, entry: EntryId) -> Vec<u8> {
+        self.path_within(entry, usize::MAX).unwrap_or_default()
+    }
+
+    /// The same, or `None` if it is longer than this many bytes. NTFS does not limit how deep folders can be
+    /// inside each other, so a path can have millions.
+    pub fn path_within(&self, entry: EntryId, most: usize) -> Option<Vec<u8>> {
         let mut chain = Vec::with_capacity(16);
-        let mut at = entry;
+        let (mut at, mut length) = (entry, self.meta.mount.len());
         while at != ROOT {
             chain.push(at);
+            length += self.folded_name(at).len() + 1;
+            if length > most {
+                return None;
+            }
             at = self.parent(at);
         }
         let mut path = self.meta.mount.as_bytes().to_vec();
@@ -362,7 +485,7 @@ impl VolumeIndex {
             }
             self.push_name(*part, &mut path);
         }
-        path
+        Some(path)
     }
 
     /// Groups every entry under its folder.
@@ -403,11 +526,30 @@ impl VolumeIndex {
             + bytes(&t.dir_security)
             + bytes(&self.places)
             + self.skip.heap_bytes()
+            + self.plain.heap_bytes()
             + self.tracker.as_ref().map_or(0, Tracker::heap_bytes)
     }
 
     pub fn name_bytes(&self) -> usize {
         self.table.names.len()
+    }
+
+    /// Reads a little from each page of memory that searches use. If nobody has searched for hours and other programs
+    /// needed the memory, Windows has moved some of it to the disk. This brings it back before somebody waits for
+    /// it. If all of it is there, that takes a fraction of a millisecond.
+    pub fn wake(&self) {
+        let t = &self.table;
+        wake(&t.names);
+        wake(&t.capitals);
+        wake(&t.name_start);
+        wake(&t.parent);
+        wake(&t.size.small);
+        wake(&t.modified);
+        wake(&t.flags);
+        wake(&t.dir_entry);
+        wake(&self.places);
+        self.skip.wake();
+        self.plain.wake();
     }
 
     pub(crate) fn derive_places(&self) -> Result<Vec<Place>, &'static str> {
@@ -468,6 +610,17 @@ fn folder_penalty(folded_name: &[u8]) -> u8 {
         b"program files" | b"program files (x86)" => 60,
         _ => 0,
     }
+}
+
+/// The name that covers `position` in a table of names, searching forward from `from`.
+pub(crate) fn name_at(starts: &[u32], position: usize, from: usize) -> usize {
+    let (mut low, mut step) = (from, 1);
+    while low + step < starts.len() && starts[low + step] as usize <= position {
+        low += step;
+        step *= 2;
+    }
+    let high = (low + step).min(starts.len());
+    low + starts[low..high].partition_point(|start| *start as usize <= position) - 1
 }
 
 impl Table {
@@ -872,6 +1025,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn media_in_the_same_place_are_told_apart() {
+        let card = VolumeMeta { serial: 7, file_system: "exFAT".into(), ..meta("E:\\") };
+        assert!(card.is_of(7, "exFAT") && !card.is_of(8, "exFAT") && !card.is_of(7, "FAT32"));
+        assert!(card.is_of(0, "exFAT") && !card.is_of(0, "FAT32"));
+        let unknown = VolumeMeta { serial: 0, ..card };
+        assert!(unknown.is_of(7, "exFAT") && !unknown.is_of(7, "FAT32"));
+    }
+
+    #[test]
+    fn an_index_of_any_size_can_be_woken() {
+        for len in [0, 1, 4_095, 4_096, 4_097, 300_000] {
+            wake(&vec![7_u8; len]);
+            wake(&vec![7_u64; len]);
+            wake(&vec![Place::default(); len]);
+        }
+        let mut b = Builder::new(ROOT_KEY);
+        dir(&mut b, 40, ROOT_KEY, "Résumé", 0);
+        b.finish(meta("C:\\"), Skip::default()).0.wake();
+    }
+
+    #[test]
     fn paths_follow_folders_in_any_order() {
         let mut b = Builder::new(ROOT_KEY);
         // Children arrive before their parents, as they can in an MFT.
@@ -885,6 +1059,10 @@ pub(crate) mod tests {
         assert!(lost.is_empty());
         assert_eq!(paths(&index), ["C:\\Docs", "C:\\Docs\\2024", "C:\\Docs\\2024\\tax.xlsx", "C:\\Docs\\report.pdf"]);
         assert_eq!(index.path(ROOT), b"C:\\");
+        let deepest = index.entries().max_by_key(|entry| index.path(*entry).len()).unwrap();
+        let path = index.path(deepest);
+        // With one byte to spare for a separator.
+        assert_eq!([path.len() + 1, path.len() - 1].map(|most| index.path_within(deepest, most)), [Some(path), None]);
         assert_eq!(index.dir_count(), 3);
     }
 
@@ -953,8 +1131,8 @@ pub(crate) mod tests {
         for entry in (0..index.len()).step_by(7) {
             let start = index.table.name_start[entry] as usize;
             for from in [0, entry / 2, entry] {
-                assert_eq!(index.entry_at(start, from), entry);
-                assert_eq!(index.entry_at(index.table.name_start[entry + 1] as usize - 1, from), entry);
+                assert_eq!(name_at(&index.table.name_start, start, from), entry);
+                assert_eq!(name_at(&index.table.name_start, index.table.name_start[entry + 1] as usize - 1, from), entry);
             }
         }
     }

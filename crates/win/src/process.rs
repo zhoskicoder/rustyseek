@@ -1,4 +1,5 @@
 use std::io;
+use std::marker::PhantomData;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::null_mut;
 use std::sync::OnceLock;
@@ -8,7 +9,9 @@ use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, OpenProcessToken};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThread, GetProcessTimes, GetThreadPriority, OpenProcessToken, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+};
 
 /// Whether this process runs with administrator rights.
 pub fn is_elevated() -> bool {
@@ -73,6 +76,40 @@ pub fn cpu_time() -> Duration {
     Duration::from_nanos((ticks(kernel) + ticks(user)) * 100)
 }
 
+/// While this exists, the current thread goes before those of other programs, even if they keep all processors busy.
+/// For what somebody is waiting for, if it takes only a few milliseconds.
+pub struct Hurry {
+    before: i32,
+    /// It means the thread that has made it, so it must stay there.
+    _is_of_this_thread: PhantomData<*const ()>,
+}
+
+impl Hurry {
+    pub fn start() -> Self {
+        // SAFETY: takes no arguments and returns a constant that needs no closing.
+        let thread = unsafe { GetCurrentThread() };
+        // SAFETY: the handle means this thread.
+        let before = unsafe { GetThreadPriority(thread) };
+        // SAFETY: as above. If it fails, this thread has to wait for its turn like all others.
+        unsafe { SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST) };
+        Self { before, _is_of_this_thread: PhantomData }
+    }
+
+    /// Until the thread ends.
+    pub fn for_ever() {
+        std::mem::forget(Self::start());
+    }
+}
+
+impl Drop for Hurry {
+    fn drop(&mut self) {
+        // SAFETY: takes no arguments and returns a constant that needs no closing.
+        let thread = unsafe { GetCurrentThread() };
+        // SAFETY: the handle means this thread, and this is what it had before.
+        unsafe { SetThreadPriority(thread, self.before) };
+    }
+}
+
 /// Calls `action` on another thread when the user presses Ctrl+C or closes the console window.
 /// The program ends as soon as it returns. Only the first call of this function counts.
 pub fn before_exit(action: impl Fn() + Send + Sync + 'static) -> io::Result<()> {
@@ -95,6 +132,34 @@ pub fn before_exit(action: impl Fn() + Send + Sync + 'static) -> io::Result<()> 
 mod tests {
     use std::time::{Duration, Instant};
 
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL};
+
+    use super::Hurry;
+
+    #[test]
+    fn a_thread_hurries_only_as_long_as_it_should() {
+        let priority = || {
+            // SAFETY: takes no arguments and returns a constant that needs no closing.
+            let thread = unsafe { GetCurrentThread() };
+            // SAFETY: the handle means this thread.
+            unsafe { GetThreadPriority(thread) }
+        };
+        assert_eq!(priority(), THREAD_PRIORITY_NORMAL);
+        let first = Hurry::start();
+        let second = Hurry::start();
+        assert_eq!(priority(), THREAD_PRIORITY_HIGHEST);
+        drop(second);
+        assert_eq!(priority(), THREAD_PRIORITY_HIGHEST, "the first one still needs it");
+        drop(first);
+        assert_eq!(priority(), THREAD_PRIORITY_NORMAL);
+        std::thread::spawn(move || {
+            Hurry::for_ever();
+            assert_eq!(priority(), THREAD_PRIORITY_HIGHEST);
+        })
+        .join()
+        .unwrap();
+    }
+
     #[test]
     fn processor_time_grows_with_work() {
         let (before, started) = (super::cpu_time(), Instant::now());
@@ -111,7 +176,8 @@ mod tests {
         let before = super::memory();
         assert!(before.working_set > 100_000 && before.private > 100_000);
         let block = std::hint::black_box(vec![1u8; 64 << 20]);
-        assert!(super::memory().private >= before.private + (60 << 20));
+        // Other tests may give back a few megabytes at the same time.
+        assert!(super::memory().private >= before.private + (40 << 20));
         drop(block);
     }
 }

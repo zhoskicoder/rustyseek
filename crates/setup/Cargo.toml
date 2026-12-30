@@ -1,0 +1,28 @@
+[package]
+name = "rustyseek-setup"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Installs and removes RustySeek"
+
+[lib]
+name = "rustyseek_setup"
+
+# Its manifest asks for administrator rights, which a test program must not need.
+[[bin]]
+name = "rustyseek-setup"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+rustyseek-gui.workspace = true
+rustyseek-win.workspace = true
+
+[build-dependencies]
+rustyseek-resources.workspace = true
+
+[lints]
+workspace = true

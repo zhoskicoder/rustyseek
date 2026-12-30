@@ -16,12 +16,12 @@ use rayon::Scope;
 use rustyseek_core::index::Children;
 use rustyseek_core::time::filetime_to_unix;
 use rustyseek_core::{EntryId, Source, VolumeIndex, flag, name};
-use rustyseek_indexer::folders::{default_threads, verbatim};
+use rustyseek_indexer::folders::{default_threads, inside, verbatim};
 use rustyseek_win::WindowsZone;
 
 use crate::args::Args;
 use crate::data;
-use crate::show::{Out, count, date};
+use crate::show::{Out, count, date, printable};
 
 /// Clocks and delayed writes make changes shortly before that moment look like changes after it.
 const MARGIN: i64 = 5;
@@ -30,7 +30,7 @@ pub fn run(args: Args, out: &mut Out) -> Result<(), String> {
     let wanted = args.drives()?;
     let catalog = data::load()?;
     let mut wrong = 0;
-    for volume in catalog.volumes.iter().filter(|v| wanted.is_empty() || wanted.iter().any(|w| v.meta.mount.eq_ignore_ascii_case(w))) {
+    for volume in data::choose(&catalog, &wanted)? {
         let started = Instant::now();
         let check = Check::of(volume);
         let problems = check.problems.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -57,19 +57,33 @@ pub fn run(args: Args, out: &mut Out) -> Result<(), String> {
         list(&late, out);
         out.line(&format!("      {} unexplained differences", count(problems.len() as u64)));
         list(&problems, out);
+        if !problems.is_empty() && folders_keep_their_date(&volume.meta.file_system) {
+            out.line("      This file system does not date changes in a folder. So what has gone or got another name since then is counted here, too.");
+        }
         wrong += problems.len();
-        if late.len() as u64 > compared / 1000 {
-            // A handful is normal. This many would mean that sizes or dates are read wrongly.
+        if !is_normal(late.len(), compared) {
+            // This many would mean that sizes or dates are read wrongly.
             wrong += late.len();
         }
     }
     if wrong > 0 { Err(format!("the index differs from the drive in {wrong} places")) } else { Ok(()) }
 }
 
+/// Whether a folder keeps its date when something is added to it, renamed in it or removed from it.
+/// So it is with FAT32 and exFAT.
+fn folders_keep_their_date(file_system: &str) -> bool {
+    file_system.to_ascii_uppercase().contains("FAT")
+}
+
+/// Whether it can be expected that Windows disagrees with itself about that many entries.
+fn is_normal(late: usize, compared: u64) -> bool {
+    late as u64 <= (compared / 1000).max(10)
+}
+
 fn list(items: &[String], out: &mut Out) {
     const SHOWN: usize = 25;
     for item in items.iter().take(SHOWN) {
-        out.line(&format!("        {item}"));
+        out.line(&format!("        {}", printable(item)));
     }
     if items.len() > SHOWN {
         out.line(&format!("        and {} more", count((items.len() - SHOWN) as u64)));
@@ -130,7 +144,7 @@ impl<'a> Check<'a> {
         for &entry in self.index.dir_of(folder).map_or(&[][..], |dir| self.children.of(dir)) {
             self.compared.fetch_add(1, Relaxed);
             let name = self.index.name(entry);
-            let child = path.join(std::ffi::OsString::from_wide(&name::to_utf16(&name)));
+            let child = inside(&path, std::ffi::OsString::from_wide(&name::to_utf16(&name)));
             let Some(listed) = on_disk.remove(&name) else {
                 self.difference(&path, &child, "is in the index but not on the drive");
                 continue;
@@ -152,7 +166,7 @@ impl<'a> Check<'a> {
         }
         for name in on_disk.keys() {
             self.compared.fetch_add(1, Relaxed);
-            let child = path.join(std::ffi::OsString::from_wide(&name::to_utf16(name)));
+            let child = inside(&path, std::ffi::OsString::from_wide(&name::to_utf16(name)));
             self.difference(&path, &child, "is on the drive but not in the index");
         }
     }
@@ -202,7 +216,8 @@ impl<'a> Check<'a> {
     }
 
     /// Records a difference, unless the folder has changed since the index was up to date. Adding,
-    /// removing or renaming anything updates the date of the folder that contains it.
+    /// removing or renaming anything updates the date of the folder that contains it, but not on all
+    /// file systems: see [`folders_keep_their_date`].
     fn difference(&self, folder: &Path, path: &Path, what: &str) {
         let changed =
             |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| self.is_new(filetime_to_unix(m.last_write_time().max(m.creation_time()))));
@@ -245,6 +260,12 @@ mod tests {
         let mut list = list.lock().unwrap().clone();
         list.sort();
         list.iter().map(|line| line.replace(&format!("{}\\", folder.0.display()), "")).collect()
+    }
+
+    #[test]
+    fn a_file_in_use_does_not_make_a_small_drive_faulty() {
+        assert!(is_normal(0, 0) && is_normal(1, 2) && is_normal(10, 500) && is_normal(4_000, 4_000_000));
+        assert!(!is_normal(11, 500) && !is_normal(4_001, 4_000_000));
     }
 
     /// Does to a folder what a faulty index would get wrong about it.

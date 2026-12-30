@@ -15,7 +15,7 @@ use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     CR_SUCCESS, HCMNOTIFICATION, PCM_NOTIFY_CALLBACK,
 };
 use windows_sys::Win32::System::Ioctl::GUID_DEVINTERFACE_VOLUME;
-use windows_sys::Win32::UI::WindowsAndMessaging::GUID_IO_VOLUME_LOCK;
+use windows_sys::Win32::UI::WindowsAndMessaging::{GUID_IO_VOLUME_CHANGE, GUID_IO_VOLUME_LOCK};
 use windows_sys::core::GUID;
 
 use crate::{Event, wait};
@@ -81,7 +81,7 @@ unsafe extern "system" fn on_volume_change(
 }
 
 /// Notices when Windows wants to eject, lock or format the drive that an open file is on, which
-/// fails as long as anything on it is open.
+/// fails as long as anything on it is open. Also notices when the drive gets another label.
 pub struct ReleaseWatch {
     registration: Registration<Release>,
 }
@@ -89,16 +89,18 @@ pub struct ReleaseWatch {
 struct Release {
     wanted: Arc<Event>,
     done: Event,
+    relabeled: Arc<Event>,
 }
 
 impl ReleaseWatch {
     /// How long Windows is kept waiting at most.
     const PATIENCE: Duration = Duration::from_secs(4);
 
-    pub fn new(file: &File) -> io::Result<Self> {
+    /// `relabeled` is set whenever the drive gets another label.
+    pub fn new(file: &File, relabeled: Arc<Event>) -> io::Result<Self> {
         let mut filter = CM_NOTIFY_FILTER { FilterType: CM_NOTIFY_FILTER_TYPE_DEVICEHANDLE, ..Default::default() };
         filter.u.DeviceHandle = CM_NOTIFY_FILTER_0_1 { hTarget: file.as_raw_handle() };
-        let release = Arc::new(Release { wanted: Arc::new(Event::new()?), done: Event::new()? });
+        let release = Arc::new(Release { wanted: Arc::new(Event::new()?), done: Event::new()?, relabeled });
         Ok(Self { registration: Registration::new(filter, release, Some(on_file_event))? })
     }
 
@@ -130,6 +132,9 @@ unsafe extern "system" fn on_file_event(
             let data = unsafe { &*data };
             // SAFETY: for a custom event on a file, this is the part that is filled in.
             let event = unsafe { data.u.DeviceHandle }.EventGuid;
+            if same(event, GUID_IO_VOLUME_CHANGE) {
+                release.relabeled.set();
+            }
             same(event, GUID_IO_VOLUME_LOCK)
         }
         _ => false,
@@ -159,7 +164,7 @@ mod tests {
 
         let path = std::env::temp_dir().join(format!("rustyseek-release-{}", std::process::id()));
         let file = File::create(&path).unwrap();
-        let watch = ReleaseWatch::new(&file).unwrap();
+        let watch = ReleaseWatch::new(&file, event.clone()).unwrap();
         assert!(!watch.wanted().is_set());
         watch.done();
         drop(watch);
@@ -178,18 +183,21 @@ mod tests {
         unsafe { on_volume_change(null_mut(), context, CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL, std::ptr::null(), 0) };
         assert!(event.is_set());
 
-        let release = Release { wanted: Arc::new(Event::new().unwrap()), done: Event::new().unwrap() };
+        let new = || Arc::new(Event::new().unwrap());
+        let release = Release { wanted: new(), done: Event::new().unwrap(), relabeled: new() };
         let ask = |action, guid| {
             release.wanted.reset();
+            release.relabeled.reset();
             release.done.set();
             let mut data = CM_NOTIFY_EVENT_DATA::default();
             data.u.DeviceHandle.EventGuid = guid;
             // SAFETY: as above, with event data that is filled in.
             unsafe { on_file_event(null_mut(), (&raw const release).cast(), action, &data, 0) };
-            release.wanted.is_set()
+            (release.wanted.is_set(), release.relabeled.is_set())
         };
-        assert!(ask(CM_NOTIFY_ACTION_DEVICEQUERYREMOVE, GUID::default()));
-        assert!(ask(CM_NOTIFY_ACTION_DEVICECUSTOMEVENT, GUID_IO_VOLUME_LOCK));
-        assert!(!ask(CM_NOTIFY_ACTION_DEVICECUSTOMEVENT, GUID_DEVINTERFACE_VOLUME));
+        assert_eq!(ask(CM_NOTIFY_ACTION_DEVICEQUERYREMOVE, GUID::default()), (true, false));
+        assert_eq!(ask(CM_NOTIFY_ACTION_DEVICECUSTOMEVENT, GUID_IO_VOLUME_LOCK), (true, false));
+        assert_eq!(ask(CM_NOTIFY_ACTION_DEVICECUSTOMEVENT, GUID_IO_VOLUME_CHANGE), (false, true));
+        assert_eq!(ask(CM_NOTIFY_ACTION_DEVICECUSTOMEVENT, GUID_DEVINTERFACE_VOLUME), (false, false));
     }
 }

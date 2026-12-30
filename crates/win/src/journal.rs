@@ -6,12 +6,15 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::ptr::null;
 
-use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+use windows_sys::Wdk::Storage::FileSystem::{FileHardLinkInformation, NtQueryInformationFile};
+use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, RtlNtStatusToDosError, STATUS_BUFFER_OVERFLOW, STATUS_SUCCESS};
 use windows_sys::Win32::Storage::FileSystem as fs;
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Ioctl::{
     FSCTL_GET_NTFS_FILE_RECORD, FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_UNPRIVILEGED_USN_JOURNAL, FSCTL_READ_USN_JOURNAL,
 };
 
+use crate::Permissions;
 use crate::device::{SHARE_ALL, control, device_path};
 
 /// What a volume's change journal currently holds.
@@ -107,15 +110,14 @@ pub fn read_file_record(volume: &File, number: u32, buffer: &mut [u8]) -> io::Re
     Ok((field(0) == number).then_some(HEADER..end))
 }
 
-/// When an entry was last added to a folder or removed from it, as a Windows file time. `None` if
-/// the folder is gone. `volume` can be anything open on the same volume, and `reference` is the
-/// folder's record number together with its sequence number.
+/// Opens a file or folder to ask about it, but not to read it. `None` if it is gone. `volume` can be
+/// anything open on the same volume, and `reference` is the record number together with its sequence
+/// number.
 ///
-/// NTFS keeps that date in memory. It can take very long until it is in the folder's record, which
-/// happens when somebody closes the folder. Opening a folder by its number does not keep anybody
-/// from renaming the folders around it, as opening it by its path would.
-pub fn folder_date(volume: &File, reference: u64) -> io::Result<Option<u64>> {
-    let folder = fs::FILE_ID_DESCRIPTOR {
+/// Opening a folder by its number does not keep anybody from renaming the folders around it, as
+/// opening it by its path would.
+fn open_by_number(volume: &File, reference: u64, access: u32) -> io::Result<Option<File>> {
+    let file = fs::FILE_ID_DESCRIPTOR {
         dwSize: size_of::<fs::FILE_ID_DESCRIPTOR>() as u32,
         Type: fs::FileIdType,
         Anonymous: fs::FILE_ID_DESCRIPTOR_0 { FileId: reference as i64 },
@@ -124,14 +126,87 @@ pub fn folder_date(volume: &File, reference: u64) -> io::Result<Option<u64>> {
     let flags = fs::FILE_FLAG_BACKUP_SEMANTICS | fs::FILE_FLAG_OPEN_REPARSE_POINT;
     // SAFETY: the volume is open, the descriptor is complete and states its size, and the security
     // attributes may be null.
-    let handle = unsafe { fs::OpenFileById(volume.as_raw_handle(), &folder, fs::FILE_READ_ATTRIBUTES, SHARE_ALL, null(), flags) };
+    let handle = unsafe { fs::OpenFileById(volume.as_raw_handle(), &file, access, SHARE_ALL, null(), flags) };
     if handle == INVALID_HANDLE_VALUE {
         let error = io::Error::last_os_error();
         return if matches!(error.raw_os_error(), Some(2 | 87)) { Ok(None) } else { Err(error) };
     }
     // SAFETY: the call succeeded, so this is an open handle that nobody else owns.
-    let folder = unsafe { File::from_raw_handle(handle) };
+    Ok(Some(unsafe { File::from_raw_handle(handle) }))
+}
+
+/// When an entry was last added to a folder or removed from it, as a Windows file time. `None` if
+/// the folder is gone. See [`open_by_number`] for `volume` and `reference`.
+///
+/// NTFS keeps that date in memory. It can take very long until it is in the folder's record, which
+/// happens when somebody closes the folder.
+pub fn folder_date(volume: &File, reference: u64) -> io::Result<Option<u64>> {
+    let Some(folder) = open_by_number(volume, reference, fs::FILE_READ_ATTRIBUTES)? else { return Ok(None) };
     folder.metadata().map(|data| Some(data.last_write_time()))
+}
+
+/// The permissions of a folder. `None` if it is gone. See [`open_by_number`] for `volume` and
+/// `reference`.
+pub fn folder_permissions(volume: &File, reference: u64) -> io::Result<Option<Permissions>> {
+    open_by_number(volume, reference, fs::READ_CONTROL)?.map(|folder| Permissions::of(&folder)).transpose()
+}
+
+/// The size of a file, and the folder and name of each of its hard links.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Links {
+    pub size: u64,
+    /// The number of the folder together with its sequence number, and the name in UTF-16. Short 8.3
+    /// names are not among them.
+    pub names: Vec<(u64, Vec<u16>)>,
+}
+
+/// Asks NTFS for the size and the names of a file as they are now. `None` if the file is gone. See
+/// [`open_by_number`] for `volume` and `reference`.
+pub fn links(volume: &File, reference: u64) -> io::Result<Option<Links>> {
+    /// A file can have 1,024 names, and each needs 530 bytes at most.
+    const MOST: usize = 1 << 20;
+    let Some(file) = open_by_number(volume, reference, fs::FILE_READ_ATTRIBUTES)? else { return Ok(None) };
+    let mut buffer = vec![0_u64; 512];
+    loop {
+        let room = size_of_val(&buffer[..]);
+        let mut result = IO_STATUS_BLOCK::default();
+        // SAFETY: the file is open, `result` and the buffer may be written to, and the size of the
+        // buffer is passed. The call has ended when it returns, because the file was not opened for
+        // overlapped requests.
+        let status = unsafe {
+            NtQueryInformationFile(file.as_raw_handle(), &mut result, buffer.as_mut_ptr().cast(), room as u32, FileHardLinkInformation)
+        };
+        match status {
+            STATUS_SUCCESS => break,
+            // There can be more names than a moment ago, so it may take several attempts.
+            STATUS_BUFFER_OVERFLOW if room < MOST => buffer = vec![0; buffer.len() * 4],
+            // SAFETY: any number may be passed.
+            _ => return Err(io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32)),
+        }
+    }
+    let names = parse_links(bytemuck::cast_slice(&buffer)).ok_or(io::ErrorKind::InvalidData)?;
+    Ok(Some(Links { size: file.metadata()?.file_size(), names }))
+}
+
+/// Reads FILE_LINKS_INFORMATION: the bytes needed for all, the number of entries, and the entries.
+/// Each has the distance to the next one, the folder, the length of the name, and the name.
+fn parse_links(bytes: &[u8]) -> Option<Vec<(u64, Vec<u16>)>> {
+    const FIRST: usize = 8;
+    let number = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    let mut names = Vec::new();
+    let mut at = FIRST;
+    for left in (0..number(4)?).rev() {
+        let folder = u64::from_le_bytes(bytes.get(at + 8..at + 16)?.try_into().ok()?);
+        let length = number(at + 16)? as usize * 2;
+        let name = bytes.get(at + 20..)?.get(..length)?;
+        names.push((folder, name.as_chunks().0.iter().map(|unit| u16::from_le_bytes(*unit)).collect()));
+        let next = number(at)? as usize;
+        if left > 0 && next == 0 {
+            return None;
+        }
+        at = at.checked_add(next)?;
+    }
+    Some(names)
 }
 
 #[cfg(test)]
@@ -200,6 +275,64 @@ mod tests {
         assert!(first < created && second >= created, "{first} {created} {second}");
         std::fs::remove_dir_all(&folder).unwrap();
         assert_eq!(folder_date(&root, reference).unwrap(), None);
+    }
+
+    #[test]
+    fn all_names_of_a_file() {
+        let root = crate::open_folder(r"C:\").unwrap();
+        let folder = std::env::temp_dir().join(format!("rustyseek-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let [one, other] = ["one", "другая"].map(|name| folder.join(name));
+        [&one, &other].iter().for_each(|folder| std::fs::create_dir_all(folder).unwrap());
+        // Long enough to get a short name, too.
+        let first = one.join("the name it had at first.txt");
+        std::fs::write(&first, vec![b'1'; 5_000]).unwrap();
+        let (file, [one_number, other_number]) = (reference(&first), [&one, &other].map(|folder| reference(folder)));
+        let name = |folder: u64, name: &str| (folder, name.encode_utf16().collect::<Vec<u16>>());
+        let mut expected = vec![name(one_number, "the name it had at first.txt")];
+        assert_eq!(links(&root, file).unwrap(), Some(Links { size: 5_000, names: expected.clone() }));
+        // Nobody closes the file in between, so the size is not in the folder yet.
+        let mut open = OpenOptions::new().append(true).open(&first).unwrap();
+        std::io::Write::write_all(&mut open, b"more").unwrap();
+        for number in 0..1_000 {
+            let new = format!("ещё одно имя {number}");
+            std::fs::hard_link(&first, other.join(&new)).unwrap();
+            expected.push(name(other_number, &new));
+        }
+        let mut found = links(&root, file).unwrap().unwrap();
+        found.names.sort();
+        expected.sort();
+        assert!(found.size == 5_004 && found.names == expected, "{} bytes, {} names", found.size, found.names.len());
+        drop(open);
+
+        // This keeps nobody from renaming the folders around it, nor from removing the file.
+        let held = open_by_number(&root, file, fs::FILE_READ_ATTRIBUTES).unwrap().unwrap();
+        std::fs::rename(&one, folder.join("renamed")).unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        drop(held);
+        assert_eq!(links(&root, file).unwrap(), None);
+    }
+
+    #[test]
+    fn what_windows_says_about_names_is_checked() {
+        let entry = |next: u32, folder: u64, length: u32, name: &[u16]| {
+            let name = name.iter().flat_map(|unit| unit.to_le_bytes());
+            [&next.to_le_bytes()[..], &[0; 4], &folder.to_le_bytes(), &length.to_le_bytes()]
+                .concat()
+                .into_iter()
+                .chain(name)
+                .collect::<Vec<u8>>()
+        };
+        let list = |count: u32, entries: &[Vec<u8>]| [&0_u32.to_le_bytes()[..], &count.to_le_bytes(), &entries.concat()].concat();
+        let two = [entry(24, 5, 2, &[65, 66]), entry(0, 6, 1, &[67])];
+        assert_eq!(parse_links(&list(2, &two)), Some(vec![(5, vec![65, 66]), (6, vec![67])]));
+        assert_eq!(parse_links(&list(0, &[])), Some(vec![]));
+        // More entries or longer names than there are.
+        assert_eq!(parse_links(&list(3, &two)), None);
+        assert_eq!(parse_links(&list(1, &[entry(0, 5, 3, &[65, 66])])), None);
+        assert_eq!(parse_links(&list(1, &[entry(0, 5, u32::MAX, &[65, 66])])), None);
+        assert_eq!(parse_links(&list(2, &[entry(u32::MAX, 5, 1, &[65])])), None);
+        assert_eq!(parse_links(&[0; 7]), None);
     }
 
     #[test]

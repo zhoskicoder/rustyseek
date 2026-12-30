@@ -12,6 +12,9 @@ const END: u32 = 0xFFFF_FFFF;
 /// Name of the short 8.3 alias that Windows generates for old programs.
 pub const DOS_NAMESPACE: u8 = 2;
 
+/// Attribute lists are never longer than this.
+const MAX_LIST: usize = 256 << 10;
+
 /// Records are protected in blocks of this size, whatever the sector size.
 const BLOCK: usize = 512;
 
@@ -158,6 +161,26 @@ impl<'a> Attribute<'a> {
         })
     }
 
+    /// The lines of an attribute list. A long one is not in its record but elsewhere on the disk. `read`
+    /// gets the beginning of a run from there: the bytes asked for, or a few more. Whatever a damaged
+    /// record claims, that is never more than such a list can have.
+    pub fn list(&self, mut read: impl FnMut(Run, usize) -> Result<Vec<u8>, Error>) -> Result<Vec<ListEntry>, Error> {
+        const DAMAGED: Error = Error::Damaged("unreadable attribute list");
+        let Some(extents) = self.extents() else { return parse_attribute_list(self.value().ok_or(DAMAGED)?) };
+        if extents.size > MAX_LIST as u64 {
+            return Err(Error::Damaged("the attribute list is too long"));
+        }
+        let size = extents.size as usize;
+        let mut contents = Vec::new();
+        for run in extents.runs()? {
+            if contents.len() >= size {
+                break;
+            }
+            contents.extend(read(run, size - contents.len())?);
+        }
+        parse_attribute_list(contents.get(..size).ok_or(DAMAGED)?)
+    }
+
     /// The length of the value. An attribute can be split over several records, and only the
     /// first part states the length; the others return `None`.
     pub fn size(&self) -> Option<u64> {
@@ -254,7 +277,7 @@ pub fn parse_attribute_list(mut list: &[u8]) -> Result<Vec<ListEntry>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::image::{RecordWriter, file_name, standard_information};
+    use crate::image::{RecordWriter, file_name, list_entry, standard_information};
 
     fn sample() -> Vec<u8> {
         let mut writer = RecordWriter::new(1024, 40, 3, true, false, None);
@@ -263,6 +286,39 @@ mod tests {
         writer.resident(DATA, None, b"hello");
         writer.resident(DATA, Some("Zone.Identifier"), b"[ZoneTransfer]");
         writer.finish()
+    }
+
+    #[test]
+    fn a_long_list_is_read_from_the_disk_but_never_too_much() {
+        const CLUSTER: usize = 2 << 20;
+        let list: Vec<u8> = (0..9_000).flat_map(|number| list_entry(FILE_NAME, 0, number, 1)).collect();
+        let read = |size: usize, runs: &[Run]| {
+            let mut writer = RecordWriter::new(1024, 40, 3, true, false, None);
+            writer.non_resident(ATTRIBUTE_LIST, 0, size as u64, runs);
+            let mut raw = writer.finish();
+            let record = Record::open(&mut raw).unwrap().unwrap();
+            let attribute = record.attributes().next().unwrap().unwrap();
+            let mut total = 0;
+            let result = attribute.list(|run, most| {
+                assert!(most <= MAX_LIST);
+                total += CLUSTER;
+                // Cluster 7 has the list, all others have nothing in them.
+                let mut bytes = vec![0; CLUSTER];
+                bytes[..list.len()].copy_from_slice(&if run.start == Some(7) { list.clone() } else { vec![0; list.len()] });
+                Ok(bytes)
+            });
+            assert!(total <= CLUSTER, "{total}");
+            result
+        };
+        let run = |start: Option<u64>, clusters| Run { start, clusters };
+        let all = read(32 * 5_000, &[run(Some(7), 1)]).unwrap();
+        assert_eq!((all.len(), all[4_999].record.number), (5_000, 4_999));
+        // Neither the length of a run nor the number of them makes a difference.
+        assert_eq!(read(64, &[run(Some(7), 1 << 40)]).unwrap().len(), 2);
+        assert_eq!(read(64, &[run(Some(7), 512); 100]).unwrap().len(), 2);
+        assert!(read(64, &[]).is_err());
+        assert!(read(64, &[run(Some(8), 1)]).is_err());
+        assert!(read(MAX_LIST + 1, &[run(Some(7), 1)]).is_err());
     }
 
     #[test]

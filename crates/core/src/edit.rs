@@ -11,8 +11,10 @@ use std::ops::Deref;
 
 use crate::index::{DirId, EntryId, Full, NONE, Place, ROOT, Table, Unreadable, VolumeIndex, flag, make_room, write_bits};
 use crate::name::{self, SEPARATOR};
+use crate::plain::PlainNames;
 use crate::rows::RowMap;
 use crate::skip::SkipMap;
+use crate::visible::new_version;
 
 /// How the source of changes refers to files, and so how rows have to be found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,6 +174,15 @@ impl VolumeIndex {
         self.tracker.as_ref().map_or(0, |t| t.children[folder as usize])
     }
 
+    /// Everything in some folders, at any depth. Goes through the whole index.
+    pub fn entries_inside(&self, folders: &[DirId]) -> Vec<EntryId> {
+        if folders.is_empty() {
+            return Vec::new();
+        }
+        let is_inside = self.inside(folders);
+        self.entries().filter(|entry| is_inside[self.parent_dir(*entry) as usize] == Inside::Yes).collect()
+    }
+
     /// Whether so many rows are empty that closing the gaps is worth a short interruption.
     pub fn needs_compacting(&self) -> bool {
         self.gone > self.rows() / 16 + 4096
@@ -188,11 +199,20 @@ impl VolumeIndex {
         }
         self.places.truncate(self.table.dir_entry.len());
         (self.gone, self.gone_dirs) = (0, 0);
+        (self.folders_version, self.rows_version) = (new_version(), new_version());
+        (self.moved, self.doubted) = Default::default();
         self.skip = SkipMap::default();
         self.skip = SkipMap::new(&self.table.names, &self.table.name_start);
+        self.plain = PlainNames::default();
+        self.plain = PlainNames::new(&self.table.names, &self.table.name_start);
         if let Some(tracker) = self.tracker.take() {
             self.track(tracker.by);
         }
+    }
+
+    /// Tells of each folder whether it is one of these or inside one of them.
+    pub fn are_inside(&self, tops: &[DirId]) -> Vec<bool> {
+        self.inside(tops).into_iter().map(|inside| inside == Inside::Yes).collect()
     }
 
     /// Marks these folders and all folders inside them.
@@ -321,6 +341,7 @@ impl Editor<'_> {
             t.record.push(record);
         }
         index.skip.push(entry as usize, &t.names[start - 1..end as usize]);
+        index.plain.push(entry, &t.names[start..end as usize - 1]);
         index.tracker.as_mut().expect("checked by edit").add(t, entry);
         Ok(entry)
     }
@@ -339,8 +360,8 @@ impl Editor<'_> {
             return;
         }
         let dir = t.size.small[at];
-        if !t.dir_security.is_empty() {
-            t.dir_security[dir as usize] = facts.security;
+        if !t.dir_security.is_empty() && std::mem::replace(&mut t.dir_security[dir as usize], facts.security) != facts.security {
+            index.folders_version = new_version();
         }
         if (before ^ facts.flags) & flag::HIDDEN != 0 && entry != ROOT {
             self.replace(dir);
@@ -386,6 +407,10 @@ impl Editor<'_> {
         self.count_children(old_folder, -1);
         self.count_children(folder, 1);
         if let Some(dir) = dir {
+            if old_folder != folder {
+                self.index.folders_version = new_version();
+            }
+            self.index.moved.push(dir);
             self.replace(dir);
         }
         Ok(new)
@@ -402,6 +427,16 @@ impl Editor<'_> {
         {
             self.emptied.push(dir);
         }
+    }
+
+    /// Notes that everything in a folder is about to be looked at again. See [`VolumeIndex::moved`].
+    pub fn look_again(&mut self, folder: DirId) {
+        self.index.moved.push(folder);
+    }
+
+    /// Notes that a folder may have got other permissions. See [`VolumeIndex::doubted`].
+    pub fn doubt_permissions(&mut self, folder: DirId) {
+        self.index.doubted.push(folder);
     }
 
     /// Drops items from the list of what could not be read.
@@ -486,6 +521,9 @@ mod tests {
             children[index.parent_dir(entry) as usize] += 1;
             assert!(!index.is_gone(index.parent(entry)), "an entry outlived its folder");
         }
+        let some: Vec<DirId> = live_dirs.iter().skip(1).step_by(5).take(3).map(|dir| *dir as DirId).collect();
+        let is_in_some = |entry: &EntryId| some.iter().any(|dir| index.is_inside(index.parent_dir(*entry), *dir));
+        assert_eq!(index.entries_inside(&some), index.entries().filter(is_in_some).collect::<Vec<_>>());
         let tracker = index.tracker.as_ref().unwrap();
         for dir in live_dirs {
             assert_eq!(index.dir_of(t.dir_entry[dir]), Some(dir as DirId));
@@ -602,6 +640,11 @@ mod tests {
             }
         };
         for round in 0..150 {
+            let folders = |index: &VolumeIndex| -> Vec<DirId> {
+                (0..index.dir_rows() as DirId).filter(|dir| !index.is_gone(index.folder(*dir))).collect()
+            };
+            let before: Vec<(DirId, Vec<u8>)> = folders(&index).into_iter().map(|dir| (dir, index.path(index.folder(dir)))).collect();
+            let moved = index.moved().count();
             let mut editor = index.edit();
             for _ in 0..random.below(60) {
                 let dir_of = |editor: &Editor, model: &Model, folder: u32| match folder {
@@ -657,6 +700,12 @@ mod tests {
             drop(editor);
             check(&index);
             assert_eq!(listing(&index), model.listing(), "seed {seed}, round {round}");
+            // Whoever remembers something about a folder learns when it gets another path.
+            let is_inside = index.are_inside(&index.moved().since(moved).unwrap());
+            for (dir, path) in before {
+                let entry = index.folder(dir);
+                assert!(index.is_gone(entry) || is_inside[dir as usize] || index.path(entry) == path, "seed {seed}, round {round}");
+            }
             if round % 40 == 39 {
                 index.compact();
                 assert_eq!((index.rows(), index.gone), (index.len(), 0));
@@ -681,8 +730,9 @@ mod tests {
             let hits = catalog.search(&query, &Options { limit: usize::MAX, similar: false, ..Options::default() });
             let mut found: Vec<Vec<u8>> = hits.hits.iter().map(|hit| catalog.volume(hit).path(hit.entry)).collect();
             found.sort();
+            let plain = |text: &str| String::from_utf8(crate::plain::plain(&name::folded(text)).into_owned()).unwrap();
             let mut expected: Vec<Vec<u8>> =
-                model.entries.iter().filter(|(_, e)| e.1.to_lowercase().contains(&word)).map(|(n, _)| model.path(*n)).collect();
+                model.entries.iter().filter(|(_, e)| plain(&e.1).contains(&plain(&word))).map(|(n, _)| model.path(*n)).collect();
             expected.sort();
             assert_eq!(found.len() as u64, hits.total);
             assert_eq!(found, expected, "{word}");

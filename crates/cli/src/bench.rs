@@ -70,6 +70,9 @@ pub fn run(mut args: Args, out: &mut Out) -> Result<(), String> {
         return live::bench_live(args, out);
     }
     let files = args.number("--files")?;
+    if files == Some(0) {
+        return Err("--files needs a number of at least 1".into());
+    }
     if let Some(threads) = args.number("--threads")? {
         rayon::ThreadPoolBuilder::new().num_threads(threads).build_global().map_err(|e| e.to_string())?;
     }
@@ -113,7 +116,7 @@ fn time_keystrokes(catalog: &Catalog, out: &mut Out) {
         count(catalog.len() as u64),
         rayon::current_num_threads()
     ));
-    out.line(&format!("{:<26}{:>12}{:>12}{:>12}{:>12}", "typed one key at a time", "found", "median ms", "slowest ms", "slowest at"));
+    out.line(&format!("{:<26}{:>12}{:>12}{:>12}{:>16}", "typed one key at a time", "found", "median ms", "slowest ms", "slowest at"));
     let mut all = Vec::new();
     for typed in TYPED {
         let mut row = Vec::new();
@@ -130,7 +133,7 @@ fn time_keystrokes(catalog: &Catalog, out: &mut Out) {
             }
         }
         row.sort_unstable();
-        out.line(&format!("{typed:<26}{:>12}{:>12}{:>12}{:>12}", count(found), millis(row[row.len() / 2]), millis(slowest.0), slowest.1));
+        out.line(&format!("{typed:<26}{:>12}{:>12}{:>12}{:>16}", count(found), millis(row[row.len() / 2]), millis(slowest.0), slowest.1));
         out.flush();
         all.extend(row);
     }
@@ -163,6 +166,8 @@ fn time_words(catalog: &Catalog, file: &Path, out: &mut Out) -> Result<(), Strin
         let mut runs: Vec<_> = (0..RUNS).map(|_| keystroke(catalog, word)).collect();
         runs.sort_unstable();
         let (time, found) = runs[RUNS / 2];
+        // As in every table of this kind, so that a comma or quotation mark in it does no harm.
+        let word = if word.contains([',', '"']) { format!("\"{}\"", word.replace('"', "\"\"")) } else { word.into() };
         out.line(&format!("{word},{found},{:.3}", time.as_secs_f64() * 1000.0));
     }
     Ok(())

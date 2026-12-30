@@ -12,7 +12,7 @@ use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, INVALID_HANDLE_VALUE, STA
 use windows_sys::Win32::Storage::FileSystem::{self as fs, FILE_ATTRIBUTE_REPARSE_POINT, FindClose, FindFirstFileW, WIN32_FIND_DATAW};
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
-use crate::device::SHARE_ALL;
+use crate::device::{SHARE_ALL, open_folder};
 use crate::events::Event;
 
 /// One entry of a folder, as a listing of the folder would show it.
@@ -56,6 +56,19 @@ pub fn find(path: &Path) -> io::Result<Option<Found>> {
         modified: both(data.ftLastWriteTime.dwHighDateTime, data.ftLastWriteTime.dwLowDateTime),
         is_link,
     }))
+}
+
+/// Whether two paths lead to the same folder. If Windows cannot tell, they do not.
+pub fn is_same_folder(one: &Path, other: &Path) -> bool {
+    let number = |path: &Path| {
+        let folder = open_folder(path).ok()?;
+        let mut data = fs::BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the folder stays open during the call and the result is writable.
+        let is_known = unsafe { fs::GetFileInformationByHandle(folder.as_raw_handle(), &mut data) } != 0;
+        let number = (data.dwVolumeSerialNumber, data.nFileIndexHigh, data.nFileIndexLow);
+        (is_known && (number.1, number.2) != (0, 0)).then_some(number)
+    };
+    number(one).is_some_and(|one| number(other) == Some(one))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,7 +145,9 @@ impl FolderWatch {
             | fs::FILE_NOTIFY_CHANGE_DIR_NAME
             | fs::FILE_NOTIFY_CHANGE_ATTRIBUTES
             | fs::FILE_NOTIFY_CHANGE_SIZE
-            | fs::FILE_NOTIFY_CHANGE_LAST_WRITE;
+            | fs::FILE_NOTIFY_CHANGE_LAST_WRITE
+            // Somebody may be allowed to look into a folder now.
+            | fs::FILE_NOTIFY_CHANGE_SECURITY;
         assert!(!self.is_pending, "the previous request has not finished");
         self.event.reset();
         self.state[0] = OVERLAPPED { hEvent: self.event.as_raw_handle(), ..OVERLAPPED::default() };
@@ -224,6 +239,20 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn the_same_folder_by_other_paths() {
+        let folder = Folder::new("same");
+        let [one, other, link] = ["one", "other", "link"].map(|name| folder.0.join(name));
+        fs::create_dir(&one).unwrap();
+        fs::create_dir(&other).unwrap();
+        assert!(Command::new("cmd").args(["/c", "mklink", "/J"]).args([&link, &one]).output().unwrap().status.success());
+        assert!(is_same_folder(&one, &one) && is_same_folder(&one, &link) && is_same_folder(&one, &folder.0.join("ONE")));
+        assert!(!is_same_folder(&one, &other) && !is_same_folder(&other, &link) && !is_same_folder(&one, &folder.0));
+        let gone = folder.0.join("gone");
+        assert!(!is_same_folder(&gone, &gone) && !is_same_folder(&one, &gone));
+        fs::remove_dir(&link).unwrap();
     }
 
     #[test]

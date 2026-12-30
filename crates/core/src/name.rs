@@ -156,6 +156,11 @@ fn next_non_ascii(bytes: &[u8], from: usize) -> Option<usize> {
     None
 }
 
+/// How many bytes the first character of a non-empty name takes.
+pub(crate) fn first_len(name: &[u8]) -> usize {
+    decode(name).1
+}
+
 /// Decodes the first code point of a non-empty slice and returns it with its length.
 fn decode(bytes: &[u8]) -> (u32, usize) {
     let first = bytes[0];
@@ -176,7 +181,7 @@ fn decode(bytes: &[u8]) -> (u32, usize) {
     (cp, len)
 }
 
-fn encoded_len(cp: u32) -> usize {
+pub(crate) fn encoded_len(cp: u32) -> usize {
     match cp {
         0..=0x7F => 1,
         0x80..=0x7FF => 2,
@@ -197,7 +202,7 @@ fn encode(cp: u32, out: &mut [u8]) {
     }
 }
 
-fn push_code_point(out: &mut Vec<u8>, cp: u32) {
+pub(crate) fn push_code_point(out: &mut Vec<u8>, cp: u32) {
     let start = out.len();
     out.resize(start + encoded_len(cp), 0);
     encode(cp, &mut out[start..]);

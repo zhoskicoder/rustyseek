@@ -10,7 +10,7 @@ mod verify;
 mod watch;
 
 use std::borrow::Borrow;
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{ErrorKind, IsTerminal, Write};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -20,10 +20,12 @@ use rustyseek_indexer::{Progress, file_for, index_volume, unix_now};
 use rustyseek_win::{Kind, Volume, WindowsZone};
 
 use args::Args;
-use show::{Out, bytes, count, millis};
+use show::{Out, bytes, count, millis, printable};
 
-const HELP: &str = "\
-RustySeek 0.1 - finds files by name on every disk
+const HELP: &str = concat!(
+    "RustySeek ",
+    env!("CARGO_PKG_VERSION"),
+    " - finds files by name on every disk
 
   rsk drives                    Show every drive and how it can be indexed
   rsk index [C: D: ...]         Index all internal and USB drives, or only the ones named
@@ -47,12 +49,15 @@ RustySeek 0.1 - finds files by name on every disk
   rsk bench                     Measure search speed (see 'rsk bench --help')
   rsk clear                     Delete the saved index
 
-Filters: ext:pdf,docx  size:>100mb  disk:D  modified:today  folder\\name
+Words:   annual report  \"exactly this\"  *.pdf  img_????.jpg  folder\\name  !without
+Filters: ext:pdf,docx  kind:picture  size:>100mb  modified:today  disk:D
 In PowerShell, put filters containing < or > in quotes: rsk search \"size:>100mb\"
-";
+"
+);
 
 fn main() -> ExitCode {
-    let mut arguments: Vec<String> = std::env::args().skip(1).collect();
+    // An argument that is not text cannot mean anything here, and is refused or not found like any other.
+    let mut arguments: Vec<String> = std::env::args_os().skip(1).map(|argument| argument.to_string_lossy().into()).collect();
     let command = if arguments.is_empty() { "help".into() } else { arguments.remove(0) };
     let args = Args::new(arguments);
     let mut out = Out::new();
@@ -74,7 +79,7 @@ fn main() -> ExitCode {
         }
         other => Err(format!("unknown command '{other}'; 'rsk help' lists the commands")),
     };
-    out.flush();
+    let result = result.and(out.finish());
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
@@ -109,7 +114,8 @@ fn drives(args: Args, out: &mut Out) -> Result<(), String> {
                     "{place:<12} {:<6} {:<18} {:>10} used of {:>10}  {:<16} {method}",
                     d.file_system,
                     hardware,
-                    bytes(d.size - d.free),
+                    // With a quota, the size can be less than what is free on the whole drive.
+                    bytes(d.size.saturating_sub(d.free)),
                     bytes(d.size),
                     d.label
                 ));
@@ -122,6 +128,26 @@ fn drives(args: Args, out: &mut Out) -> Result<(), String> {
 
 fn list_volumes() -> Result<Vec<Volume>, String> {
     rustyseek_win::volumes().map_err(|e| format!("cannot list the drives: {e}"))
+}
+
+/// The drives to index: those that somebody asked for, or all that make sense.
+fn choose(volumes: Vec<Volume>, wanted: &[String], network: bool) -> Result<Vec<Volume>, String> {
+    let is_at = |volume: &Volume, wanted: &str| volume.mounts.iter().any(|mount| mount.eq_ignore_ascii_case(wanted));
+    if let Some(missing) = wanted.iter().find(|wanted| !volumes.iter().any(|volume| is_at(volume, wanted))) {
+        return Err(format!("{missing} is not a connected drive"));
+    }
+    let mut chosen = Vec::new();
+    for volume in volumes {
+        if !wanted.is_empty() && !wanted.iter().any(|wanted| is_at(&volume, wanted)) {
+            continue;
+        }
+        match skip_reason(&volume, network) {
+            Some(reason) if !wanted.is_empty() => return Err(format!("{}: {reason}", volume.mounts[0])),
+            Some(_) => {}
+            None => chosen.push(volume),
+        }
+    }
+    if chosen.is_empty() { Err("there is no drive to index".into()) } else { Ok(chosen) }
 }
 
 /// Why a volume is not indexed unless asked for.
@@ -146,22 +172,8 @@ fn index(mut args: Args, out: &mut Out) -> Result<(), String> {
     let network = args.flag("--network");
     let folders_only = args.flag("--folders");
     let wanted = args.drives()?;
+    let volumes = choose(list_volumes()?, &wanted, network)?;
     let folder = data::folder_for_writing()?;
-    let mut volumes = Vec::new();
-    for volume in list_volumes()? {
-        let is_wanted = |mount: &String| wanted.iter().any(|w| mount.eq_ignore_ascii_case(w));
-        if !wanted.is_empty() && !volume.mounts.iter().any(is_wanted) {
-            continue;
-        }
-        match skip_reason(&volume, network) {
-            Some(reason) if !wanted.is_empty() => return Err(format!("{}: {reason}", volume.mounts[0])),
-            Some(_) => {}
-            None => volumes.push(volume),
-        }
-    }
-    if volumes.is_empty() {
-        return Err("no such drive".into());
-    }
     let is_ntfs = |volume: &Volume| volume.details.as_ref().is_ok_and(|d| d.file_system == "NTFS");
     if !folders_only && volumes.iter().any(is_ntfs) && !rustyseek_win::is_elevated() {
         eprintln!("Without administrator rights every folder has to be listed. That can take many minutes on a hard disk.");
@@ -181,18 +193,23 @@ fn index(mut args: Args, out: &mut Out) -> Result<(), String> {
         finished.store(true, Relaxed);
         outcomes
     });
-    let mut failed = false;
+    let (mut is_saved, mut failed) = (false, false);
     for (volume, outcome) in volumes.iter().zip(outcomes) {
         match outcome {
-            Ok(summary) => out.line(&summary),
+            Ok(summary) => {
+                is_saved = true;
+                out.line(&summary);
+            }
             Err(reason) => {
                 failed = true;
                 out.line(&format!("{}  not indexed: {reason}", volume.mounts[0]));
             }
         }
     }
-    let memory = rustyseek_win::memory();
-    out.line(&format!("Saved in {}. Peak memory while indexing: {}.", folder.display(), bytes(memory.peak_working_set as u64)));
+    if is_saved {
+        let peak = rustyseek_win::memory().peak_working_set as u64;
+        out.line(&format!("Saved in {}. Peak memory while indexing: {}.", folder.display(), bytes(peak)));
+    }
     if failed { Err("some drives could not be indexed".into()) } else { Ok(()) }
 }
 
@@ -271,6 +288,7 @@ fn options(args: &mut Args, sort: Sort) -> Result<Options, String> {
         show_hidden: !args.flag("--no-hidden"),
         similar: !args.flag("--exact"),
         now: unix_now() as u32,
+        deadline: None,
     })
 }
 
@@ -283,31 +301,32 @@ fn search(mut args: Args, out: &mut Out, sort: Sort) -> Result<(), String> {
     let started = Instant::now();
     let catalog = data::load()?;
     let loaded = started.elapsed();
-    show_results(&catalog, &text, &options, out);
+    search_for(&catalog, &text, &options, |line| out.line(line));
     out.line(&format!("Loading the index took {} ms.", millis(loaded)));
     Ok(())
 }
 
-fn show_results<V: Borrow<VolumeIndex>>(catalog: &Catalog<V>, text: &str, options: &Options, out: &mut Out) {
+/// Searches, and calls `line` with each line of the answer.
+fn search_for<V: Borrow<VolumeIndex>>(catalog: &Catalog<V>, text: &str, options: &Options, mut line: impl FnMut(&str)) {
     let started = Instant::now();
     let query = Query::parse(text, unix_now(), &WindowsZone);
     let results = catalog.search(&query, options);
     let elapsed = started.elapsed();
     for note in &query.notes {
-        out.line(&format!("Ignored: {note}"));
+        line(&format!("Ignored: {note}"));
     }
     let exact = results.total.saturating_sub(options.offset as u64);
     for (i, hit) in results.hits.iter().enumerate() {
         if results.similar > 0 && i as u64 == exact {
-            out.line("Similar names:");
+            line("Similar names:");
         }
-        out.line(&show::hit(catalog.volume(hit), hit.entry));
+        line(&show::hit(catalog.volume(hit), hit.entry));
     }
     let mut summary = format!("{} found", count(results.total));
     if results.similar > 0 {
         summary += &format!(", and {} similar names", count(results.similar));
     }
-    out.line(&format!("{summary} in {} ms among {} files and folders.", millis(elapsed), count(catalog.len() as u64)));
+    line(&format!("{summary} in {} ms among {} files and folders.", millis(elapsed), count(catalog.len() as u64)));
 }
 
 fn shell(mut args: Args, out: &mut Out) -> Result<(), String> {
@@ -320,29 +339,35 @@ fn shell(mut args: Args, out: &mut Out) -> Result<(), String> {
         count(catalog.len() as u64),
         millis(started.elapsed())
     ));
-    for line in std::iter::from_fn(|| {
+    loop {
         out.flush();
-        eprint!("\nrsk> ");
-        std::io::stdin().lock().lines().next()
-    }) {
-        let line = line.map_err(|e| format!("cannot read what was typed: {e}"))?;
-        if line.trim().is_empty() {
-            break;
-        }
-        let mut current = Out::new();
-        show_results(&catalog, &line, &Options { now: unix_now() as u32, ..options.clone() }, &mut current);
-        current.flush();
+        let _ = write!(std::io::stderr(), "\nrsk> ");
+        let Some(line) = next_line(out)?.filter(|line| !line.trim().is_empty()) else { return Ok(()) };
+        search_for(&catalog, &line, &Options { now: unix_now() as u32, ..options.clone() }, |line| out.line(line));
     }
-    Ok(())
+}
+
+/// The next line that somebody types, or `None` at the end.
+fn next_line(out: &mut Out) -> Result<Option<String>, String> {
+    loop {
+        out.flush();
+        let mut line = String::new();
+        match std::io::stdin().read_line(&mut line) {
+            Ok(0) => return Ok(None),
+            Ok(_) => return Ok(Some(line)),
+            Err(error) if error.kind() == ErrorKind::InvalidData => out.line("This is not text. Please try again."),
+            Err(error) => return Err(format!("cannot read what was typed: {error}")),
+        }
+    }
 }
 
 fn unreadable(args: Args, out: &mut Out) -> Result<(), String> {
     let wanted = args.drives()?;
     let catalog = data::load()?;
     let mut total = 0;
-    for volume in catalog.volumes.iter().filter(|v| wanted.is_empty() || wanted.iter().any(|w| v.meta.mount.eq_ignore_ascii_case(w))) {
+    for volume in data::choose(&catalog, &wanted)? {
         for item in &volume.meta.unreadable {
-            out.line(&format!("{}  ({})", item.path, item.reason));
+            out.line(&format!("{}  ({})", printable(&item.path), item.reason));
         }
         total += volume.meta.unreadable.len() as u64;
     }
@@ -387,10 +412,42 @@ fn stats(args: Args, out: &mut Out) -> Result<(), String> {
 
 fn clear(args: Args, out: &mut Out) -> Result<(), String> {
     args.none_left()?;
-    let removed = data::clear()?;
-    out.line(&match removed {
-        0 => "There is no saved index.".to_string(),
-        n => format!("Deleted the saved index of {n} drive{}.", if n == 1 { "" } else { "s" }),
-    });
+    out.line(&data::clear()?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use rustyseek_core::store;
+    use rustyseek_win::{Details, Device};
+
+    use super::*;
+
+    /// A folder plays the part of a USB stick that is pulled out while it is being listed.
+    #[test]
+    fn a_drive_that_disappears_does_not_cost_its_index() {
+        let folder = std::env::temp_dir().join(format!("rustyseek-pulled-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        let (stick, saved) = (folder.join("stick"), folder.join("saved"));
+        fs::create_dir_all(&saved).unwrap();
+        fs::create_dir_all(stick.join("photos")).unwrap();
+        ["a.jpg", "b.jpg", r"photos\c.jpg"].iter().for_each(|name| fs::write(stick.join(name), b"1").unwrap());
+        let volume = Volume {
+            id: "stick".into(),
+            mounts: vec![format!("{}\\", stick.display())],
+            kind: Kind::Removable,
+            device: Device::default(),
+            details: Ok(Details { file_system: "exFAT".into(), ..Details::default() }),
+        };
+        index_and_save(&volume, false, &Progress::default(), &saved).unwrap();
+        let entries = || store::load(&file_for(&saved, "stick")).unwrap().len() - 1;
+        assert_eq!(entries(), 4);
+        fs::remove_dir_all(&stick).unwrap();
+        let again = index_and_save(&volume, false, &Progress::default(), &saved);
+        let left = entries();
+        fs::remove_dir_all(&folder).unwrap();
+        assert!(again.is_err() && left == 4, "{left} entries are left of 4, and rsk says: {again:?}");
+    }
 }

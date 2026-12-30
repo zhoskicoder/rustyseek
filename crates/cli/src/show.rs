@@ -1,27 +1,58 @@
 //! Output and number formatting.
 
-use std::io::{BufWriter, Stdout, Write};
+use std::borrow::Cow;
+use std::io::{self, BufWriter, ErrorKind, Stdout, Write};
 use std::time::Duration;
 
 use rustyseek_core::time::Zone;
 use rustyseek_core::{EntryId, VolumeIndex, name};
 use rustyseek_win::WindowsZone;
 
-/// Buffered standard output. Errors are ignored: they mean that whoever was reading has stopped,
-/// as in `rsk list | more`.
-pub struct Out(BufWriter<Stdout>);
+/// Buffered standard output.
+pub struct Out {
+    stream: BufWriter<Stdout>,
+    /// The first thing that went wrong.
+    failure: Option<io::Error>,
+}
 
 impl Out {
     pub fn new() -> Self {
-        Self(BufWriter::new(std::io::stdout()))
+        Self { stream: BufWriter::new(io::stdout()), failure: None }
     }
 
     pub fn line(&mut self, text: &str) {
-        let _ = writeln!(self.0, "{}", text.trim_end());
+        let result = writeln!(self.stream, "{}", text.trim_end());
+        self.note(result);
     }
 
     pub fn flush(&mut self) {
-        let _ = self.0.flush();
+        let result = self.stream.flush();
+        self.note(result);
+    }
+
+    fn note(&mut self, result: io::Result<()>) {
+        if let Err(error) = result {
+            self.failure.get_or_insert(error);
+        }
+    }
+
+    /// Fails if something was not written, for example because the disk is full. If whoever was
+    /// reading has stopped, as in `rsk list | more`, nothing is missing.
+    pub fn finish(mut self) -> Result<(), String> {
+        self.flush();
+        match self.failure.filter(|error| error.kind() != ErrorKind::BrokenPipe) {
+            Some(error) => Err(format!("cannot write everything: {}", rustyseek_win::explain(&error))),
+            None => Ok(()),
+        }
+    }
+}
+
+/// A name or path for the screen. Other systems allow line breaks and other control characters in
+/// names. They could make one file look like two, or give orders to the terminal.
+pub fn printable(text: &str) -> Cow<'_, str> {
+    match text.contains(char::is_control) {
+        true => text.replace(char::is_control, "\u{FFFD}").into(),
+        false => text.into(),
     }
 }
 
@@ -61,7 +92,7 @@ pub fn hit(volume: &VolumeIndex, entry: EntryId) -> String {
         0 => "no date".into(),
         modified => date(modified as i64, &WindowsZone),
     };
-    format!("{date:<16}  {size:>11}  {}", name::display(&volume.path(entry)))
+    format!("{date:<16}  {size:>11}  {}", printable(&name::display(&volume.path(entry))))
 }
 
 #[cfg(test)]

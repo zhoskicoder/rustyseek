@@ -2,6 +2,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
+use std::path::Path;
 use std::ptr::null_mut;
 
 use windows_sys::Win32::Storage::FileSystem as fs;
@@ -59,8 +60,15 @@ pub fn open_volume(volume: &str) -> io::Result<File> {
 
 /// Opens a folder without the right to do anything with it. That is enough to be told when Windows
 /// wants its drive back.
-pub fn open_folder(path: &str) -> io::Result<File> {
+pub fn open_folder(path: impl AsRef<Path>) -> io::Result<File> {
     OpenOptions::new().access_mode(fs::FILE_READ_ATTRIBUTES).share_mode(SHARE_ALL).custom_flags(fs::FILE_FLAG_BACKUP_SEMANTICS).open(path)
+}
+
+/// Opens a file or folder to read its [permissions](crate::Permissions). A junction is meant itself,
+/// not the place it leads to.
+pub fn open_for_permissions(path: impl AsRef<Path>) -> io::Result<File> {
+    let flags = fs::FILE_FLAG_BACKUP_SEMANTICS | fs::FILE_FLAG_OPEN_REPARSE_POINT;
+    OpenOptions::new().access_mode(fs::READ_CONTROL).share_mode(SHARE_ALL).custom_flags(flags).open(path)
 }
 
 /// `\\?\Volume{...}\` and `C:\` name the root folder; without the final backslash, and with the

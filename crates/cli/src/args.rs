@@ -1,5 +1,8 @@
 //! Command-line options: `--flag`, `--name value`, and everything else.
 
+use rustyseek_core::Query;
+use rustyseek_core::time::FixedZone;
+
 pub struct Args(Vec<String>);
 
 impl Args {
@@ -45,8 +48,9 @@ impl Args {
         }
     }
 
+    /// What to search for.
     pub fn text(self) -> Result<String, String> {
-        Ok(self.words()?.join(" "))
+        Ok(self.words()?.iter().map(|word| with_quotes(word)).collect::<Vec<_>>().join(" "))
     }
 
     pub fn none_left(self) -> Result<(), String> {
@@ -69,8 +73,32 @@ impl Args {
     }
 }
 
+/// Shells take quotation marks away, so an argument with spaces in it gets them back. But somebody can
+/// also have put a whole query in quotes, because of a `<` in it.
+fn with_quotes(word: &str) -> String {
+    if !word.contains(char::is_whitespace) || word.contains('"') {
+        return word.into();
+    }
+    if let Some(excluded) = word.strip_prefix('!') {
+        return format!("!{}", with_quotes(excluded));
+    }
+    let has_filters = |text: &str| Query::parse(text, 0, &FixedZone(0)).has_filters();
+    // The name of a drive with spaces in it, but not a drive letter with more words after it.
+    if let Some((key, name)) = word.split_once(':')
+        && key.eq_ignore_ascii_case("disk")
+        && name.split_whitespace().next().is_some_and(|first| first.trim_end_matches([':', '\\']).chars().nth(1).is_some())
+        && !has_filters(name)
+    {
+        return format!("{key}:\"{name}\"");
+    }
+    if has_filters(word) { word.into() } else { format!("\"{word}\"") }
+}
+
 #[cfg(test)]
 mod tests {
+    use rustyseek_core::Query;
+    use rustyseek_core::time::FixedZone;
+
     use super::*;
 
     fn args(text: &str) -> Args {
@@ -96,5 +124,13 @@ mod tests {
     fn drive_names() {
         assert_eq!(args("c D: E:\\ C:\\mnt\\data").drives().unwrap(), ["C:\\", "D:\\", "E:\\", "C:\\mnt\\data\\"]);
         assert!(args("photos").drives().is_err());
+    }
+
+    /// The shell has taken the quotes away from: rsk search annual disk:"My Passport"
+    #[test]
+    fn a_label_with_a_space() {
+        let text = Args::new(vec!["annual".into(), "disk:My Passport".into()]).text().unwrap();
+        let query = Query::parse(&text, 0, &FixedZone(0));
+        assert_eq!((query.words.len(), &query.filters.disks[..]), (1, &[b"my passport".to_vec()][..]), "the search is for: {text}");
     }
 }
